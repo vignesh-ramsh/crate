@@ -1,0 +1,104 @@
+# crate-vault: app + Nginx (serves the bytes) + Valkey (temporary links).
+#
+#   scripts/init-env.sh              # creates .env with fresh secrets (prints your API key once)
+#   docker compose up -d --build
+#   scripts/smoke-test.sh http://127.0.0.1:8080 <api-key>
+#
+# Development without Nginx: docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d --build
+# Guide: docs/SETUP.md
+
+name: crate-vault
+
+services:
+  valkey:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    environment:
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD:?run scripts/init-env.sh first}
+      REDISCLI_AUTH: ${VALKEY_PASSWORD}
+    # Append-only file so outstanding links survive a restart. Never published to the host.
+    command: ["sh", "-c", "exec valkey-server --requirepass \"$$VALKEY_PASSWORD\" --appendonly yes --appendfsync everysec --maxmemory 256mb --maxmemory-policy noeviction"]
+    volumes:
+      - valkey-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [internal]
+
+  app:
+    build:
+      context: .
+      args:
+        WITH_FFMPEG: ${WITH_FFMPEG:-true}
+    image: crate-vault:local
+    restart: unless-stopped
+    init: true # reaps ffmpeg children
+    depends_on:
+      valkey: { condition: service_healthy }
+    environment:
+      CRATE_CONFIG: /etc/crate-vault/config.toml
+      CRATE_PUBLIC_BASE_URL: ${CRATE_PUBLIC_BASE_URL:?run scripts/init-env.sh first}
+      CRATE_API_KEY_HASHES: ${CRATE_API_KEY_HASHES:?run scripts/init-env.sh first}
+      CRATE_REDIS_URL: redis://:${VALKEY_PASSWORD}@valkey:6379/0
+      # X-Real-IP is believed only from the nginx container (fixed address below).
+      CRATE_TRUSTED_PROXIES: 172.30.0.10/32
+      CRATE_DELIVERY: x-accel
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - vault:/srv/crate-vault
+      - ./deploy/docker/config.toml:/etc/crate-vault/config.toml:ro
+    healthcheck:
+      test: ["CMD", "crate-vault", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    pids_limit: 256
+    networks: [internal]
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      app: { condition: service_healthy }
+    # Same uid/gid as the app so it can read the 0640/0750 vault; read-only mount.
+    user: "10001:10001"
+    volumes:
+      - vault:/srv/crate-vault:ro
+      - ./deploy/docker/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/docker/realip.conf:/etc/nginx/realip.conf:ro
+      - ./deploy/nginx/crate-vault.locations.conf:/etc/nginx/snippets/crate-vault.locations.conf:ro
+    # Published on loopback by default; put TLS in front, or set CRATE_BIND=0.0.0.0.
+    ports:
+      - "${CRATE_BIND:-127.0.0.1}:${CRATE_HTTP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 128
+    networks:
+      internal:
+        ipv4_address: 172.30.0.10
+
+volumes:
+  vault:
+  valkey-data:
+
+networks:
+  internal:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

@@ -1,0 +1,19 @@
+# Development override: no Nginx, the app serves the files itself (delivery = "direct").
+#
+#   docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d --build
+#   curl -H "Authorization: Bearer $KEY" http://127.0.0.1:8088/healthz
+#
+# Same auth, links, thumbnails and limits as production; only the last step (sending the
+# bytes) differs. Not recommended for large files or heavy traffic.
+
+services:
+  nginx:
+    profiles: ["disabled"] # excluded from `up`
+  app:
+    environment:
+      CRATE_DELIVERY: direct
+      # Links must point at the app's own port, not at Nginx.
+      CRATE_PUBLIC_BASE_URL: ${CRATE_DIRECT_BASE_URL:-http://127.0.0.1:8088}
+      CRATE_TRUSTED_PROXIES: "" # clients connect straight to the app: believe no X-Real-IP header
+    ports:
+      - "${CRATE_BIND:-127.0.0.1}:${CRATE_DIRECT_PORT:-8088}:8088"

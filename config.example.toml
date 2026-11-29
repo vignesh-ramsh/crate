@@ -1,7 +1,9 @@
 # crate-vault configuration. Every key is optional except api_key_hashes.
 # Load with: crate-vault serve --config /etc/crate-vault/config.toml
-# Env overrides: CRATE_LISTEN, CRATE_STORAGE_ROOT, CRATE_PUBLIC_BASE_URL,
-#                CRATE_REDIS_URL, CRATE_API_KEY_HASHES
+# Env overrides: CRATE_LISTEN, CRATE_STORAGE_ROOT, CRATE_PUBLIC_BASE_URL, CRATE_REDIS_URL,
+#                CRATE_API_KEY_HASHES, CRATE_DELIVERY (x-accel|direct),
+#                CRATE_TRUSTED_PROXIES (comma-separated CIDRs)
+# Docker: see docker-compose.yml and deploy/docker/config.toml. Guide: docs/SETUP.md
 # This file may hold the Redis password: chmod 0640, owner root:crate.
 
 # Keep the app on loopback; nginx is its only client.

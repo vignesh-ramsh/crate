@@ -23,11 +23,25 @@ flows and the security review.
 
 ## Requirements
 
-* Redis ≥ 6.2 or Valkey
+* Valkey (tested with 7.2 and 8.1) or a Redis-compatible server, for the temporary links
 * `ffmpeg`, for video thumbnails (optional: `thumbnail.video = false`)
 * Nginx, for production delivery
+* Or just Docker: the compose file bundles all of the above
 
-## Quick start (development, no nginx)
+## Quick start with Docker (production-style: app + Nginx + Valkey)
+
+```bash
+scripts/init-env.sh https://files.example.com      # creates .env, prints your API key once
+docker compose up -d --build
+scripts/smoke-test.sh http://127.0.0.1:8080 <api-key>
+```
+
+Development without Nginx: `docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d --build`.
+
+* **[docs/SETUP.md](docs/SETUP.md)**: full step-by-step setup (requirements, Docker, bare metal, HTTPS, backups, troubleshooting)
+* **[docs/INTEGRATION.md](docs/INTEGRATION.md)**: connecting your applications, with Python/Node/PHP clients and Frappe
+
+## Quick start (development, no nginx, no Docker)
 
 ```bash
 cargo build --release
@@ -82,6 +96,8 @@ new tus.Upload(file, {
 ## Tests
 
 ```bash
-cargo test               # unit + HTTP tests (needs Redis/Valkey; video test needs ffmpeg)
-scripts/e2e-nginx.sh     # real binary behind real nginx + Redis + ffmpeg
+cargo test               # unit + HTTP tests (needs Valkey/Redis; video test needs ffmpeg)
+scripts/e2e-nginx.sh     # real binary behind real nginx + Valkey + ffmpeg
+scripts/smoke-test.sh <url> <api-key>    # checks any running install (Docker, systemd, direct)
+cd integrations/python && CRATE_URL=... CRATE_KEY=... python3 -m unittest -v test_crate_client
 ```

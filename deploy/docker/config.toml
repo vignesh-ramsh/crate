@@ -1,0 +1,30 @@
+# Non-secret settings for the Docker stack, mounted read-only into the app container.
+# Secrets and addresses come from .env (see docker-compose.yml); environment variables
+# win over anything set here. Full reference: config.example.toml
+#
+# public_base_url, storage_root, redis_url, api_key_hashes, trusted_proxies: set via .env
+
+[link]
+one_time = true
+allow_override = true
+one_time_mode = "bound"      # "bound" lets the claiming client resume; "strict" = single request
+default_ttl_secs = 300
+max_ttl_secs = 86400
+
+[upload]
+max_file_size = 10737418240  # keep nginx client_max_body_size (deploy/nginx/*.locations.conf) >= this
+min_free_bytes = 1073741824
+
+# Empty = open to everyone. Example: upload = ["10.0.0.0/8"]
+[ip_allowlist]
+upload = []
+download = []
+
+[rate_limit]
+upload = { per_second = 10.0, burst = 30 }
+download = { per_second = 20.0, burst = 60 }
+
+[thumbnail]
+enabled = true
+sizes = { sm = 160, md = 480, lg = 1024 }
+default_size = "md"

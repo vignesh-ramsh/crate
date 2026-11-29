@@ -244,6 +244,24 @@ impl Config {
         if let Ok(v) = std::env::var("CRATE_REDIS_URL") {
             cfg.redis_url = v;
         }
+        if let Ok(v) = std::env::var("CRATE_DELIVERY") {
+            cfg.delivery = match v.trim() {
+                "x-accel" => Delivery::XAccel,
+                "direct" => Delivery::Direct,
+                other => bail!("CRATE_DELIVERY must be 'x-accel' or 'direct', got '{other}'"),
+            };
+        }
+        if let Ok(v) = std::env::var("CRATE_TRUSTED_PROXIES") {
+            cfg.trusted_proxies = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    s.parse::<IpNet>()
+                        .with_context(|| format!("CRATE_TRUSTED_PROXIES: invalid CIDR '{s}'"))
+                })
+                .collect::<anyhow::Result<_>>()?;
+        }
         if let Ok(v) = std::env::var("CRATE_API_KEY_HASHES") {
             cfg.api_key_hashes = v
                 .split(',')

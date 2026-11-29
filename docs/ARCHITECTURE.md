@@ -275,7 +275,20 @@ Each class (upload and download) has its own token bucket per client:
 Classes: every `/v1/*` route uses the **upload** allowlist and rate limit;
 `/d/*` and `/p/*` use the **download** ones.
 
-## 10. Trade-offs
+## 10. Deployment
+
+* **Docker Compose** (`docker-compose.yml`): `valkey` (password, AOF persistence, never published), `app`
+  (the Rust binary plus ffmpeg) and `nginx` (unprivileged, serves the vault read-only). The app and Nginx run as
+  the same uid (10001) so Nginx can read the `0640` files; both containers have read-only root filesystems, no
+  capabilities, memory and process limits. Nginx has a fixed address on the compose network, and the app trusts
+  `X-Real-IP` only from that address (`CRATE_TRUSTED_PROXIES`). A TLS proxy in front is declared in
+  `deploy/docker/realip.conf`.
+* **Development without Nginx:** `docker-compose.direct.yml` (or `CRATE_DELIVERY=direct`). Same checks and
+  links; the app sends the bytes itself.
+* **Bare metal:** systemd unit and Nginx files under `deploy/`.
+* Setup steps: [SETUP.md](SETUP.md). Application integration: [INTEGRATION.md](INTEGRATION.md).
+
+## 11. Trade-offs
 
 * **Single writer for metadata.** redb allows one process per file. Links in
   Redis are already shared, so running several instances only needs a shared
