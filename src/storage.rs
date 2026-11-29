@@ -2,8 +2,9 @@
 //!
 //! ```text
 //! <root>/                    0750
-//!   public/<path>/<aa>/<bb>/<id>     files 0640, dirs 0750 (readable by nginx group)
-//!   private/<path>/<aa>/<bb>/<id>
+//!   public/<path>/<aa>/<id>          files 0640, dirs 0750 (readable by nginx group)
+//!   public/<path>/<aa>/<id>.<size>.jpg   thumbnails
+//!   private/<path>/<aa>/<id>   (<aa> = first two hex chars of <id>)
 //!   .crate/                  0700 (never exposed to nginx)
 //!     meta.redb              metadata
 //!     tmp/                   multipart uploads being received

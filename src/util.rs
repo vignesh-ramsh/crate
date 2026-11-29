@@ -5,7 +5,7 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
-use crate::store::Disposition;
+use crate::links::Disposition;
 
 pub fn now_secs() -> u64 {
     SystemTime::now()

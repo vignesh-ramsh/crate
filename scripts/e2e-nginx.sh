@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test: real crate-vault binary behind real nginx, using the
-# shipped deploy/nginx/crate-vault.locations.conf.
+# shipped deploy/nginx/crate-vault.locations.conf. Needs nginx, ffmpeg and a
+# Redis/Valkey at $REDIS_URL (default redis://127.0.0.1:6379/0).
 #
 #   cargo build && scripts/e2e-nginx.sh
 set -euo pipefail
@@ -32,9 +33,14 @@ listen = "127.0.0.1:$APP_PORT"
 storage_root = "$ROOT"
 public_base_url = "$BASE"
 api_key_hashes = ["$(printf %s "$KEY" | sha256sum | cut -d' ' -f1)"]
+redis_url = "${REDIS_URL:-redis://127.0.0.1:6379/0}"
+redis_prefix = "crate-e2e:$KEY:"
 [link]
-mode = "bound"
+one_time = true
+one_time_mode = "bound"
 default_ttl_secs = 60
+[upload]
+min_free_bytes = 0
 EOF
 
 USER_LINE=""
@@ -83,7 +89,7 @@ SHA=$(sha256sum "$WORK/payslip.pdf" | cut -d' ' -f1)
 RES=$(curl -sf -H "$AUTH" -F path=payroll/payslips/2026 -F private=1 -F "file=@$WORK/payslip.pdf;type=application/pdf" "$BASE/v1/files")
 ID=$(sed -E 's/.*"id":"([0-9a-f]{32})".*/\1/' <<<"$RES")
 expect "multipart upload stores sha256" "$(grep -o "\"sha256\":\"$SHA\"" <<<"$RES" | wc -l)" 1
-[[ -f "$ROOT/private/payroll/payslips/2026/${ID:0:2}/${ID:2:2}/$ID" ]] && ok "file sharded at private/payroll/payslips/2026/${ID:0:2}/${ID:2:2}/$ID" || fail "sharded path"
+[[ -f "$ROOT/private/payroll/payslips/2026/${ID:0:2}/$ID" ]] && ok "stored at private/payroll/payslips/2026/${ID:0:2}/$ID" || fail "storage path"
 
 # 2. one-time link, full download via X-Accel-Redirect
 URL=$(curl -sf -H "$AUTH" -X POST "$BASE/v1/files/$ID/links" | sed -E 's/.*"url":"([^"]+)".*/\1/')
@@ -108,7 +114,7 @@ expect "curl -C - resume completes file" "$(sha256sum "$WORK/resumed" | cut -d' 
 expect "other client -> 404" "$(curl -s -A client-b -o /dev/null -w '%{http_code}' "$URL")" 404
 
 # 5. internal locations are not directly reachable
-expect "direct /_vault access -> 404" "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/_vault/private/payroll/payslips/2026/${ID:0:2}/${ID:2:2}/$ID")" 404
+expect "direct /_vault access -> 404" "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/_vault/private/payroll/payslips/2026/${ID:0:2}/$ID")" 404
 expect "API without key -> 401" "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/files?path=payroll")" 401
 expect "token redacted in access log" "$(grep -c '/d/<redacted>' "$WORK/access.log")" "$(grep -c '"GET /d/' "$WORK/access.log")"
 
@@ -136,5 +142,29 @@ FID=$(grep -i '^crate-file-id:' <<<"$HDRS" | tr -d '\r' | cut -d' ' -f2)
 expect "tus final offset" "$OFF" 2500000
 TURL=$(curl -sf -H "$AUTH" -X POST "$BASE/v1/files/$FID/links" | sed -E 's/.*"url":"([^"]+)".*/\1/')
 expect "tus upload downloads intact" "$(curl -sf "$TURL" | sha256sum | cut -d' ' -f1)" "$BSHA"
+
+# 8. reusable link when asked
+RURL=$(curl -sf -H "$AUTH" -d '{"one_time":false}' "$BASE/v1/files/$ID/links" | sed -E 's/.*"url":"([^"]+)".*/\1/')
+expect "reusable link, client A" "$(curl -s -A a -o /dev/null -w '%{http_code}' "$RURL")" 200
+expect "reusable link, client B" "$(curl -s -A b -o /dev/null -w '%{http_code}' "$RURL")" 200
+
+# 9. image: thumbnail by default, original on request
+ffmpeg -loglevel error -f lavfi -i testsrc=size=1600x1200 -frames:v 1 -y "$WORK/photo.png"
+RES=$(curl -sf -H "$AUTH" -F path=photos -F private=1 -F "file=@$WORK/photo.png" "$BASE/v1/files")
+PID=$(sed -E 's/.*"id":"([0-9a-f]{32})".*/\1/' <<<"$RES")
+TURL=$(curl -sf -H "$AUTH" -X POST "$BASE/v1/files/$PID/links" | sed -E 's/.*"url":"([^"]+)".*/\1/')
+curl -sf -D "$WORK/th" -o "$WORK/thumb.jpg" "$TURL"
+expect "default link serves image/jpeg thumbnail" "$(grep -i '^content-type:' "$WORK/th" | tr -d '\r' | cut -d' ' -f2-)" "image/jpeg"
+expect "thumbnail is 480x360" "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 "$WORK/thumb.jpg")" "480,360"
+OURL=$(curl -sf -H "$AUTH" -d '{"variant":"original"}' "$BASE/v1/files/$PID/links" | sed -E 's/.*"url":"([^"]+)".*/\1/')
+expect "explicit original is byte-identical" "$(curl -sf "$OURL" | sha256sum)" "$(sha256sum < "$WORK/photo.png")"
+
+# 10. video thumbnail via ffmpeg
+ffmpeg -loglevel error -f lavfi -i testsrc=duration=2:size=640x360:rate=10 -pix_fmt yuv420p -y "$WORK/clip.mp4"
+RES=$(curl -sf -H "$AUTH" -F path=videos -F private=0 -F "file=@$WORK/clip.mp4" "$BASE/v1/files")
+PURL=$(sed -E 's/.*"public_url":"([^"]+)".*/\1/' <<<"$RES")
+curl -sf -o "$WORK/vthumb.jpg" "$PURL?size=sm"
+expect "public video URL serves 160x90 thumbnail" "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 "$WORK/vthumb.jpg")" "160,90"
+expect "public ?original=1 serves the video" "$(curl -sf "${PURL}?original=1" | sha256sum)" "$(sha256sum < "$WORK/clip.mp4")"
 
 echo "all $pass checks passed"

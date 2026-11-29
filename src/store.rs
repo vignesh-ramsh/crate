@@ -1,32 +1,49 @@
-//! Metadata store on top of `redb` (embedded, pure-Rust, ACID, single file).
+//! Durable metadata on top of `redb` (embedded, pure-Rust, ACID, single file).
 //!
-//! Tables (all values are JSON):
-//!
-//! | table        | key                                  | value           |
-//! |--------------|--------------------------------------|-----------------|
-//! | `files`      | file id                              | [`FileMeta`]    |
-//! | `path_index` | `<visibility>/<logical path>/<id>`   | empty           |
-//! | `tokens`     | SHA-256(token) hex                   | [`TokenRecord`] |
+//! | table        | key                                  | value             |
+//! |--------------|--------------------------------------|-------------------|
+//! | `files`      | file id                              | [`FileMeta`]      |
+//! | `path_index` | `<visibility>/<logical path>/<id>`   | empty             |
 //! | `uploads`    | upload id                            | [`UploadSession`] |
 //!
-//! Only the *hash* of a download token is stored, so a copy of the database
-//! does not contain usable links. redb has a single writer, so "check then
-//! claim" for a one-time token inside one write transaction is race-free.
+//! Temporary download links are *not* here: they live in Redis/Valkey with a
+//! native TTL (see [`crate::links`]).
 //!
 //! All methods block; async callers go through [`Store::run`].
 
 use std::{path::Path, sync::Arc};
 
 use anyhow::Context;
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::paths::{self, Visibility};
 
 const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("files");
 const PATH_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("path_index");
-const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens");
 const UPLOADS: TableDefinition<&str, &[u8]> = TableDefinition::new("uploads");
+
+/// Detected from the file's magic bytes, never from the client's claims.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FileKind {
+    Image,
+    Video,
+    #[default]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThumbStatus {
+    /// Not an image/video, or thumbnails are disabled.
+    #[default]
+    None,
+    Pending,
+    Ready,
+    /// Generation failed (corrupt/unsupported media). Originals still work.
+    Failed,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileMeta {
@@ -38,6 +55,10 @@ pub struct FileMeta {
     pub size: u64,
     pub sha256: String,
     pub created_at: u64,
+    #[serde(default)]
+    pub kind: FileKind,
+    #[serde(default)]
+    pub thumbnail: ThumbStatus,
 }
 
 impl FileMeta {
@@ -45,40 +66,13 @@ impl FileMeta {
         paths::relative_file_uri(self.visibility, &self.path, &self.id)
     }
 
+    pub fn thumb_rel_uri(&self, size: &str) -> String {
+        paths::relative_thumb_uri(self.visibility, &self.path, &self.id, size)
+    }
+
     fn index_key(&self) -> String {
         format!("{}/{}/{}", self.visibility.as_str(), self.path, self.id)
     }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Disposition {
-    #[default]
-    Attachment,
-    Inline,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TokenRecord {
-    pub file_id: String,
-    pub disposition: Disposition,
-    /// The link must be *first used* before this instant.
-    pub expires_at: u64,
-    pub claim: Option<Claim>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Claim {
-    pub fingerprint: String,
-    pub claimed_at: u64,
-    /// The claiming client may re-request (resume) until this instant.
-    pub until: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum ClaimPolicy {
-    Strict,
-    Bound { window_secs: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,12 +89,6 @@ pub struct UploadSession {
     pub expires_at: u64,
     /// Set once the upload has been finalised into a stored file.
     pub file_id: Option<String>,
-}
-
-#[derive(Debug, Default)]
-pub struct GcReport {
-    pub tokens_removed: usize,
-    pub expired_uploads: Vec<UploadSession>,
 }
 
 #[derive(Clone)]
@@ -123,7 +111,6 @@ impl Store {
         {
             w.open_table(FILES)?;
             w.open_table(PATH_INDEX)?;
-            w.open_table(TOKENS)?;
             w.open_table(UPLOADS)?;
         }
         w.commit()?;
@@ -163,6 +150,26 @@ impl Store {
         v.map(|v| dec(v.value())).transpose()
     }
 
+    /// Read-modify-write of a file's thumbnail status. No-op if the file was
+    /// deleted in the meantime.
+    pub fn set_thumbnail(&self, id: &str, status: ThumbStatus) -> anyhow::Result<Option<FileMeta>> {
+        let w = self.db.begin_write()?;
+        let out = {
+            let mut t = w.open_table(FILES)?;
+            let current = t.get(id)?.map(|v| dec::<FileMeta>(v.value())).transpose()?;
+            match current {
+                Some(mut m) => {
+                    m.thumbnail = status;
+                    t.insert(id, enc(&m)?.as_slice())?;
+                    Some(m)
+                }
+                None => None,
+            }
+        };
+        w.commit()?;
+        Ok(out)
+    }
+
     pub fn delete_file(&self, id: &str) -> anyhow::Result<Option<FileMeta>> {
         let w = self.db.begin_write()?;
         let meta = {
@@ -183,8 +190,8 @@ impl Store {
         Ok(meta)
     }
 
-    /// Lists files under a logical path. Non-recursive by default (direct
-    /// children only). Uses a prefix range scan on `path_index`.
+    /// Lists files under a logical path (direct children unless `recursive`)
+    /// with a prefix range scan on `path_index`.
     pub fn list_files(
         &self,
         vis: Visibility,
@@ -216,83 +223,7 @@ impl Store {
         Ok(out)
     }
 
-    // ---- tokens -----------------------------------------------------------
-
-    pub fn put_token(&self, hash: &str, rec: &TokenRecord) -> anyhow::Result<()> {
-        let w = self.db.begin_write()?;
-        w.open_table(TOKENS)?.insert(hash, enc(rec)?.as_slice())?;
-        w.commit()?;
-        Ok(())
-    }
-
-    /// Redeems a download token.
-    ///
-    /// * unclaimed + not expired → `consume` decides: claim it (bound) or
-    ///   delete it (strict). With `consume = false` (HEAD) it is only checked.
-    /// * claimed → allowed only for the same fingerprint inside the window.
-    ///
-    /// Returns `None` for unknown, expired, consumed or foreign tokens; the
-    /// caller answers all of these with the same 404.
-    pub fn claim_token(
-        &self,
-        hash: &str,
-        fingerprint: &str,
-        now: u64,
-        policy: ClaimPolicy,
-        consume: bool,
-    ) -> anyhow::Result<Option<TokenRecord>> {
-        // Fast path: already claimed by this client. Read-only, no fsync.
-        {
-            let r = self.db.begin_read()?;
-            let t = r.open_table(TOKENS)?;
-            let Some(v) = t.get(hash)? else {
-                return Ok(None);
-            };
-            let rec: TokenRecord = dec(v.value())?;
-            match &rec.claim {
-                Some(c) => {
-                    let ok = c.fingerprint == fingerprint && now <= c.until;
-                    return Ok(ok.then_some(rec));
-                }
-                None if now > rec.expires_at => return Ok(None),
-                None if !consume => return Ok(Some(rec)),
-                None => {}
-            }
-        }
-
-        // Slow path: first use. Re-check inside the single-writer transaction
-        // so two concurrent first requests cannot both win.
-        let w = self.db.begin_write()?;
-        let result = {
-            let mut t = w.open_table(TOKENS)?;
-            let current = t
-                .get(hash)?
-                .map(|v| dec::<TokenRecord>(v.value()))
-                .transpose()?;
-            match current {
-                Some(mut rec) if rec.claim.is_none() && now <= rec.expires_at => match policy {
-                    ClaimPolicy::Strict => {
-                        t.remove(hash)?;
-                        Some(rec)
-                    }
-                    ClaimPolicy::Bound { window_secs } => {
-                        rec.claim = Some(Claim {
-                            fingerprint: fingerprint.to_owned(),
-                            claimed_at: now,
-                            until: now.saturating_add(window_secs),
-                        });
-                        t.insert(hash, enc(&rec)?.as_slice())?;
-                        Some(rec)
-                    }
-                },
-                _ => None,
-            }
-        };
-        w.commit()?;
-        Ok(result)
-    }
-
-    // ---- uploads ----------------------------------------------------------
+    // ---- resumable uploads -----------------------------------------------
 
     pub fn put_upload(&self, s: &UploadSession) -> anyhow::Result<()> {
         let w = self.db.begin_write()?;
@@ -300,6 +231,22 @@ impl Store {
             .insert(s.id.as_str(), enc(s)?.as_slice())?;
         w.commit()?;
         Ok(())
+    }
+
+    /// Inserts a new session unless `max` sessions already exist (atomic).
+    pub fn create_upload(&self, s: &UploadSession, max: usize) -> anyhow::Result<bool> {
+        let w = self.db.begin_write()?;
+        let created = {
+            let mut t = w.open_table(UPLOADS)?;
+            if t.len()? as usize >= max {
+                false
+            } else {
+                t.insert(s.id.as_str(), enc(s)?.as_slice())?;
+                true
+            }
+        };
+        w.commit()?;
+        Ok(created)
     }
 
     pub fn get_upload(&self, id: &str) -> anyhow::Result<Option<UploadSession>> {
@@ -331,30 +278,10 @@ impl Store {
         Ok(())
     }
 
-    // ---- housekeeping -----------------------------------------------------
-
-    pub fn gc(&self, now: u64) -> anyhow::Result<GcReport> {
-        let mut report = GcReport::default();
+    /// Removes expired upload sessions and returns them (for file cleanup).
+    pub fn expire_uploads(&self, now: u64) -> anyhow::Result<Vec<UploadSession>> {
         let w = self.db.begin_write()?;
-        {
-            let mut tokens = w.open_table(TOKENS)?;
-            let mut dead = Vec::new();
-            for entry in tokens.iter()? {
-                let (k, v) = entry?;
-                let rec: TokenRecord = dec(v.value())?;
-                let expired = match &rec.claim {
-                    Some(c) => now > c.until,
-                    None => now > rec.expires_at,
-                };
-                if expired {
-                    dead.push(k.value().to_owned());
-                }
-            }
-            for k in &dead {
-                tokens.remove(k.as_str())?;
-            }
-            report.tokens_removed = dead.len();
-
+        let expired = {
             let mut uploads = w.open_table(UPLOADS)?;
             let mut expired = Vec::new();
             for entry in uploads.iter()? {
@@ -367,10 +294,10 @@ impl Store {
             for s in &expired {
                 uploads.remove(s.id.as_str())?;
             }
-            report.expired_uploads = expired;
-        }
+            expired
+        };
         w.commit()?;
-        Ok(report)
+        Ok(expired)
     }
 }
 
@@ -394,6 +321,8 @@ mod tests {
             size: 1,
             sha256: String::new(),
             created_at: 0,
+            kind: FileKind::Other,
+            thumbnail: ThumbStatus::None,
         }
     }
 
@@ -434,67 +363,32 @@ mod tests {
     }
 
     #[test]
-    fn token_lifecycle() {
+    fn thumbnail_status_and_session_cap() {
         let (_d, s) = store();
-        let rec = TokenRecord {
-            file_id: "f".into(),
-            disposition: Disposition::Attachment,
-            expires_at: 100,
-            claim: None,
-        };
-        let bound = ClaimPolicy::Bound { window_secs: 50 };
-
-        s.put_token("h", &rec).unwrap();
-        assert!(
-            s.claim_token("h", "fp1", 10, bound, false)
-                .unwrap()
-                .is_some(),
-            "HEAD does not claim"
-        );
-        assert!(
-            s.claim_token("h", "fp1", 10, bound, true)
-                .unwrap()
-                .is_some(),
-            "first GET claims"
-        );
-        assert!(
-            s.claim_token("h", "fp1", 30, bound, true)
-                .unwrap()
-                .is_some(),
-            "same client resumes"
-        );
-        assert!(
-            s.claim_token("h", "fp2", 30, bound, true)
-                .unwrap()
-                .is_none(),
-            "other client refused"
-        );
-        assert!(
-            s.claim_token("h", "fp1", 61, bound, true)
-                .unwrap()
-                .is_none(),
-            "window closed"
-        );
-
-        s.put_token("s", &rec).unwrap();
+        let a = paths::new_id();
+        s.put_file(&meta(&a, "x")).unwrap();
+        let m = s.set_thumbnail(&a, ThumbStatus::Ready).unwrap().unwrap();
+        assert_eq!(m.thumbnail, ThumbStatus::Ready);
         assert!(s
-            .claim_token("s", "fp1", 10, ClaimPolicy::Strict, true)
+            .set_thumbnail(&paths::new_id(), ThumbStatus::Ready)
             .unwrap()
-            .is_some());
-        assert!(
-            s.claim_token("s", "fp1", 10, ClaimPolicy::Strict, true)
-                .unwrap()
-                .is_none(),
-            "strict is single use"
-        );
+            .is_none());
 
-        s.put_token("e", &rec).unwrap();
-        assert!(
-            s.claim_token("e", "fp1", 101, bound, true)
-                .unwrap()
-                .is_none(),
-            "unused link expired"
-        );
-        assert_eq!(s.gc(200).unwrap().tokens_removed, 2);
+        let mk = |id: String| UploadSession {
+            id,
+            visibility: Visibility::Private,
+            path: "x".into(),
+            name: "n".into(),
+            content_type: "t".into(),
+            length: 1,
+            offset: 0,
+            expected_sha256: None,
+            created_at: 0,
+            expires_at: 10,
+            file_id: None,
+        };
+        assert!(s.create_upload(&mk(paths::new_id()), 1).unwrap());
+        assert!(!s.create_upload(&mk(paths::new_id()), 1).unwrap());
+        assert_eq!(s.expire_uploads(11).unwrap().len(), 1);
     }
 }

@@ -1,6 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{bail, Context};
+use ipnet::IpNet;
 use serde::Deserialize;
 
 /// How file bytes reach the client.
@@ -14,40 +18,44 @@ pub enum Delivery {
     Direct,
 }
 
-/// What "one-time" means for a download link.
+/// How a *one-time* link behaves once it is first used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum LinkMode {
-    /// The first GET deletes the token. Range still works inside that single
+pub enum OneTimeMode {
+    /// The first GET deletes the link. Range works inside that single
     /// response, but a broken download cannot be resumed.
     Strict,
-    /// The first GET *claims* the token for one client (IP + User-Agent
-    /// fingerprint). Only that client may re-request it (Range/resume) until
-    /// the resume window closes. Every other client gets 404.
+    /// The first GET claims the link for one client (IP + User-Agent). Only
+    /// that client may re-request it (Range/resume) until the resume window
+    /// closes; everyone else gets 404.
     Bound,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LinkConfig {
-    /// Lifetime of an unused link.
+    /// Whether new links are single-use (`true`) or reusable until they
+    /// expire (`false`).
+    pub one_time: bool,
+    /// Let API callers choose `"one_time": true|false` per link.
+    pub allow_override: bool,
+    pub one_time_mode: OneTimeMode,
     pub default_ttl_secs: u64,
-    /// Upper bound a caller may request.
     pub max_ttl_secs: u64,
-    pub mode: LinkMode,
-    /// In `bound` mode: how long after the first use the claiming client may resume.
+    /// `bound` mode: how long after first use the claiming client may resume.
     pub resume_window_secs: u64,
-    /// In `bound` mode: include the client IP in the fingerprint (disable for
-    /// mobile clients that hop networks).
+    /// `bound` mode: include the client IP in the fingerprint.
     pub bind_ip: bool,
 }
 
 impl Default for LinkConfig {
     fn default() -> Self {
         Self {
+            one_time: true,
+            allow_override: true,
+            one_time_mode: OneTimeMode::Bound,
             default_ttl_secs: 300,
             max_ttl_secs: 86_400,
-            mode: LinkMode::Bound,
             resume_window_secs: 3_600,
             bind_ip: true,
         }
@@ -57,10 +65,14 @@ impl Default for LinkConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UploadConfig {
-    /// Maximum size of a single file in bytes (multipart and resumable).
+    /// Maximum size of one file in bytes (multipart and resumable).
     pub max_file_size: u64,
-    /// Idle lifetime of an unfinished resumable upload (refreshed on every chunk).
+    /// Idle lifetime of an unfinished resumable upload (refreshed by each chunk).
     pub session_ttl_secs: u64,
+    /// Cap on concurrent unfinished resumable uploads.
+    pub max_pending_sessions: usize,
+    /// Refuse uploads that would leave less than this much free disk space.
+    pub min_free_bytes: u64,
 }
 
 impl Default for UploadConfig {
@@ -68,6 +80,90 @@ impl Default for UploadConfig {
         Self {
             max_file_size: 10 * 1024 * 1024 * 1024,
             session_ttl_secs: 86_400,
+            max_pending_sessions: 1_000,
+            min_free_bytes: 1024 * 1024 * 1024,
+        }
+    }
+}
+
+/// CIDR allowlists. An empty list means "allow everyone".
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IpAllowlistConfig {
+    /// Applies to the whole management API (`/v1/*`): uploads, links, metadata.
+    pub upload: Vec<IpNet>,
+    /// Applies to file delivery (`/d/*`, `/p/*`).
+    pub download: Vec<IpNet>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rate {
+    /// Sustained requests per second per client IP. `0` disables the limit.
+    pub per_second: f64,
+    /// Requests allowed in a burst above the sustained rate.
+    pub burst: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RateLimitConfig {
+    pub upload: Rate,
+    pub download: Rate,
+    /// Upper bound on tracked client IPs (memory cap).
+    pub max_tracked_ips: usize,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            upload: Rate {
+                per_second: 10.0,
+                burst: 30,
+            },
+            download: Rate {
+                per_second: 20.0,
+                burst: 60,
+            },
+            max_tracked_ips: 100_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThumbnailConfig {
+    pub enabled: bool,
+    /// Named sizes (longest edge in pixels). Only these can ever be generated.
+    pub sizes: BTreeMap<String, u32>,
+    pub default_size: String,
+    /// JPEG quality 1..=100.
+    pub quality: u8,
+    /// Images larger than this many pixels are not decoded (decompression bombs).
+    pub max_input_pixels: u64,
+    /// Parallel thumbnail jobs (CPU bound).
+    pub concurrency: usize,
+    /// Generate the default size right after upload instead of on first request.
+    pub eager: bool,
+    /// Video thumbnails need ffmpeg.
+    pub video: bool,
+    pub ffmpeg_path: PathBuf,
+    pub ffmpeg_timeout_secs: u64,
+}
+
+impl Default for ThumbnailConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sizes: BTreeMap::from([("sm".into(), 160), ("md".into(), 480), ("lg".into(), 1024)]),
+            default_size: "md".into(),
+            quality: 80,
+            max_input_pixels: 100_000_000,
+            concurrency: 2,
+            eager: true,
+            video: true,
+            ffmpeg_path: "ffmpeg".into(),
+            ffmpeg_timeout_secs: 30,
         }
     }
 }
@@ -86,11 +182,21 @@ pub struct Config {
     pub delivery: Delivery,
     /// SHA-256 (hex) of each accepted API key. Plain keys are never stored.
     pub api_key_hashes: Vec<String>,
-    /// Trust `X-Real-IP` from Nginx. Only safe when `listen` is loopback/private.
-    pub trust_proxy_headers: bool,
+    /// Redis / Valkey holding the temporary links. `rediss://` needs the
+    /// `redis-tls` build feature. Put credentials in the URL or use
+    /// `CRATE_REDIS_URL`.
+    pub redis_url: String,
+    /// Key namespace, so several deployments can share one Redis.
+    pub redis_prefix: String,
+    /// Peers whose `X-Real-IP` header is believed (normally only Nginx on
+    /// loopback). For anyone else the TCP peer address is used.
+    pub trusted_proxies: Vec<IpNet>,
     pub gc_interval_secs: u64,
     pub link: LinkConfig,
     pub upload: UploadConfig,
+    pub ip_allowlist: IpAllowlistConfig,
+    pub rate_limit: RateLimitConfig,
+    pub thumbnail: ThumbnailConfig,
 }
 
 impl Default for Config {
@@ -102,10 +208,15 @@ impl Default for Config {
             internal_prefix: "/_vault".into(),
             delivery: Delivery::XAccel,
             api_key_hashes: Vec::new(),
-            trust_proxy_headers: true,
+            redis_url: "redis://127.0.0.1:6379/0".into(),
+            redis_prefix: "crate:".into(),
+            trusted_proxies: vec!["127.0.0.1/32".parse().unwrap(), "::1/128".parse().unwrap()],
             gc_interval_secs: 60,
             link: LinkConfig::default(),
             upload: UploadConfig::default(),
+            ip_allowlist: IpAllowlistConfig::default(),
+            rate_limit: RateLimitConfig::default(),
+            thumbnail: ThumbnailConfig::default(),
         }
     }
 }
@@ -129,6 +240,9 @@ impl Config {
         }
         if let Ok(v) = std::env::var("CRATE_PUBLIC_BASE_URL") {
             cfg.public_base_url = v;
+        }
+        if let Ok(v) = std::env::var("CRATE_REDIS_URL") {
+            cfg.redis_url = v;
         }
         if let Ok(v) = std::env::var("CRATE_API_KEY_HASHES") {
             cfg.api_key_hashes = v
@@ -158,8 +272,45 @@ impl Config {
         if self.link.default_ttl_secs == 0 || self.link.default_ttl_secs > self.link.max_ttl_secs {
             bail!("link.default_ttl_secs must be in 1..=link.max_ttl_secs");
         }
+        if self.link.resume_window_secs == 0 {
+            bail!("link.resume_window_secs must be > 0");
+        }
         if self.upload.max_file_size == 0 {
             bail!("upload.max_file_size must be > 0");
+        }
+        for (name, r) in [
+            ("upload", self.rate_limit.upload),
+            ("download", self.rate_limit.download),
+        ] {
+            if !(r.per_second >= 0.0 && r.per_second.is_finite())
+                || (r.per_second > 0.0 && r.burst == 0)
+            {
+                bail!("rate_limit.{name}: per_second must be >= 0 and burst >= 1");
+            }
+        }
+        if self.redis_prefix.is_empty() {
+            bail!("redis_prefix must not be empty");
+        }
+        let t = &self.thumbnail;
+        if t.enabled {
+            if t.sizes.is_empty() || !t.sizes.contains_key(&t.default_size) {
+                bail!("thumbnail.default_size must be one of thumbnail.sizes");
+            }
+            for (name, px) in &t.sizes {
+                let ok_name = !name.is_empty()
+                    && name.len() <= 16
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+                if !ok_name || !(16..=4096).contains(px) {
+                    bail!(
+                        "thumbnail size '{name}': names are [a-z0-9]{{1,16}}, sizes 16..=4096 px"
+                    );
+                }
+            }
+            if !(1..=100).contains(&t.quality) || t.concurrency == 0 {
+                bail!("thumbnail.quality must be 1..=100 and concurrency >= 1");
+            }
         }
         Ok(self)
     }

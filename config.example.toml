@@ -1,11 +1,14 @@
 # crate-vault configuration. Every key is optional except api_key_hashes.
 # Load with: crate-vault serve --config /etc/crate-vault/config.toml
-# Env overrides: CRATE_LISTEN, CRATE_STORAGE_ROOT, CRATE_PUBLIC_BASE_URL, CRATE_API_KEY_HASHES
+# Env overrides: CRATE_LISTEN, CRATE_STORAGE_ROOT, CRATE_PUBLIC_BASE_URL,
+#                CRATE_REDIS_URL, CRATE_API_KEY_HASHES
+# This file may hold the Redis password: chmod 0640, owner root:crate.
 
 # Keep the app on loopback; nginx is its only client.
 listen = "127.0.0.1:8088"
 
 # Vault root; public/ and private/ are created inside it. "~" is expanded.
+#   <root>/<public|private>/<path, max 3 levels>/<first 2 id chars>/<uuid>
 storage_root = "~/crate-vault"
 
 # The URL clients use (nginx). Used to build links and tus Location headers.
@@ -15,7 +18,7 @@ public_base_url = "https://files.example.com"
 internal_prefix = "/_vault"
 
 # "x-accel" = nginx serves the bytes (production)
-# "direct"  = the app streams the file itself, with Range support (dev, no nginx)
+# "direct"  = the app streams files itself, with Range support (dev, no nginx)
 delivery = "x-accel"
 
 # SHA-256 of each API key. Generate one with: crate-vault gen-key
@@ -23,22 +26,60 @@ api_key_hashes = [
   # "3b5d...e9",
 ]
 
-# Trust X-Real-IP from nginx (needed for IP-bound links). Only with a loopback `listen`.
-trust_proxy_headers = true
+# Redis or Valkey holding the temporary links (native TTL expiry).
+# With a password: redis://:PASSWORD@127.0.0.1:6379/0
+# TLS (rediss://) needs the binary built with `--features redis-tls`.
+redis_url = "redis://127.0.0.1:6379/0"
+redis_prefix = "crate:"
 
-# How often expired tokens and abandoned uploads are cleaned up.
+# Peers whose X-Real-IP header is trusted. Everyone else is identified by
+# the TCP peer address, so the header cannot be spoofed to dodge limits.
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+
 gc_interval_secs = 60
 
 [link]
+# true  = links work once (see one_time_mode); false = reusable until expiry.
+one_time = true
+# Let API callers pick per link: {"one_time": false}
+allow_override = true
+# How a one-time link behaves after its first use:
+#   "bound"  - claimed by the first client (IP + User-Agent); only that client
+#              may re-request it (Range / resume) during resume_window_secs.
+#   "strict" - deleted on first use; a broken download cannot be resumed.
+one_time_mode = "bound"
 default_ttl_secs = 300        # an unused link dies after this
 max_ttl_secs = 86400          # the most a caller may ask for
-# "bound":  first GET claims the link for that client (IP + User-Agent); only
-#           that client may re-request it (Range / resume) during the resume window.
-# "strict": first GET deletes the link (no resume after a broken download).
-mode = "bound"
 resume_window_secs = 3600
 bind_ip = true                # false = bind to User-Agent only (mobile clients that change IP)
 
 [upload]
-max_file_size = 10737418240   # 10 GiB, for multipart and tus. Keep nginx client_max_body_size >= this.
-session_ttl_secs = 86400      # an unfinished tus upload expires after this much idle time
+max_file_size = 10737418240   # 10 GiB. Keep nginx client_max_body_size >= this.
+session_ttl_secs = 86400      # idle lifetime of an unfinished resumable upload
+max_pending_sessions = 1000   # cap on unfinished resumable uploads
+min_free_bytes = 1073741824   # refuse uploads that would leave less free disk
+
+# CIDR allowlists; an empty list means open to everyone.
+[ip_allowlist]
+upload = []                   # whole /v1 API, e.g. ["10.0.0.0/8", "2001:db8::/32"]
+download = []                 # /d/ links and /p/ public files
+
+# Token bucket per client IP (IPv6 per /64). per_second = 0 disables.
+[rate_limit]
+upload = { per_second = 10.0, burst = 30 }
+download = { per_second = 20.0, burst = 60 }
+max_tracked_ips = 100000
+
+[thumbnail]
+enabled = true
+# Images and videos are served as thumbnails by default; the original must
+# be asked for explicitly. Only these named sizes (longest edge, px) exist.
+sizes = { sm = 160, md = 480, lg = 1024 }
+default_size = "md"
+quality = 80                  # JPEG 1..=100
+max_input_pixels = 100000000  # refuse to decode larger images (decompression bombs)
+concurrency = 2               # parallel render jobs
+eager = true                  # render default_size right after upload
+video = true                  # needs ffmpeg
+ffmpeg_path = "ffmpeg"
+ffmpeg_timeout_secs = 30

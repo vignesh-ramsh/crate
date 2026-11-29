@@ -61,12 +61,13 @@ fn serve(cfg: Config) -> anyhow::Result<()> {
         .build()?
         .block_on(async move {
             let listen = cfg.listen.clone();
-            let state = AppState::new(cfg)?;
+            let state = AppState::new(cfg).await?;
             tracing::info!(
                 root = %state.layout.root.display(),
                 listen = %listen,
                 delivery = ?state.cfg.delivery,
-                link_mode = ?state.cfg.link.mode,
+                one_time = state.cfg.link.one_time,
+                one_time_mode = ?state.cfg.link.one_time_mode,
                 "crate-vault starting"
             );
             gc::spawn(state.clone());

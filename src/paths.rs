@@ -6,11 +6,13 @@
 //! hidden files, absolute paths, NUL bytes, backslashes and URL-encoding
 //! tricks, so a validated path can be joined onto the storage root safely.
 //!
-//! The *physical path* of a stored file adds a two-level hash shard taken from
-//! its id, so no directory ever holds more than 256 entries per level:
+//! The *physical path* of a stored file adds one directory named after the
+//! first two hex characters of its id (256 buckets per logical folder).
+//! Thumbnails sit next to the original:
 //!
 //! ```text
-//! <root>/private/payroll/payslips/2026/f7/4d/f74d3a8c9e0b4f6a8d2c1e5b7a9f0c3d
+//! <root>/private/payroll/payslips/2026/f7/f74d3a8c9e0b4f6a8d2c1e5b7a9f0c3d
+//! <root>/private/payroll/payslips/2026/f7/f74d3a8c9e0b4f6a8d2c1e5b7a9f0c3d.md.jpg
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -115,14 +117,13 @@ pub fn new_id() -> String {
 /// Also used verbatim as the suffix of the Nginx `X-Accel-Redirect` URI.
 pub fn relative_file_uri(vis: Visibility, path: &str, id: &str) -> String {
     debug_assert!(is_file_id(id));
-    format!(
-        "{}/{}/{}/{}/{}",
-        vis.as_str(),
-        path,
-        &id[0..2],
-        &id[2..4],
-        id
-    )
+    format!("{}/{}/{}/{}", vis.as_str(), path, &id[0..2], id)
+}
+
+/// Path of a thumbnail relative to the storage root. `size` is a configured
+/// size name (validated `[a-z0-9]{1,16}` at startup).
+pub fn relative_thumb_uri(vis: Visibility, path: &str, id: &str, size: &str) -> String {
+    format!("{}.{size}.jpg", relative_file_uri(vis, path, id))
 }
 
 #[cfg(test)]
@@ -171,7 +172,11 @@ mod tests {
         let id = "f74d3a8c9e0b4f6a8d2c1e5b7a9f0c3d";
         assert_eq!(
             relative_file_uri(Visibility::Private, "payroll/payslips/2026", id),
-            "private/payroll/payslips/2026/f7/4d/f74d3a8c9e0b4f6a8d2c1e5b7a9f0c3d"
+            "private/payroll/payslips/2026/f7/f74d3a8c9e0b4f6a8d2c1e5b7a9f0c3d"
+        );
+        assert_eq!(
+            relative_thumb_uri(Visibility::Public, "a", id, "md"),
+            "public/a/f7/f74d3a8c9e0b4f6a8d2c1e5b7a9f0c3d.md.jpg"
         );
         assert!(is_file_id(&new_id()));
     }

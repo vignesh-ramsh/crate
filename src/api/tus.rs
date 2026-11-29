@@ -28,8 +28,10 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::{
+    api::files::{check_free_space, classify},
     app::AppState,
     error::{AppError, AppResult},
+    media,
     paths::{self, Visibility},
     storage::Layout,
     store::{FileMeta, UploadSession},
@@ -140,6 +142,7 @@ async fn create_inner(st: AppState, h: HeaderMap) -> AppResult<Response> {
             st.cfg.upload.max_file_size
         )));
     }
+    check_free_space(&st, length)?;
     let md = parse_metadata(h.get("upload-metadata"))?;
     let path = paths::normalize_path(md.get("path").map(String::as_str).unwrap_or(""))?;
     let visibility = Visibility::from_optional_flag(md.get("private").map(String::as_str))?;
@@ -181,12 +184,15 @@ async fn create_inner(st: AppState, h: HeaderMap) -> AppResult<Response> {
         expires_at: now + st.cfg.upload.session_ttl_secs,
         file_id: None,
     };
-    Layout::create_file(&st.layout.upload_path(&session.id))
-        .await?
-        .sync_all()
-        .await?;
-    let s = session.clone();
-    st.store.run(move |db| db.put_upload(&s)).await?;
+    let part = st.layout.upload_path(&session.id);
+    Layout::create_file(&part).await?.sync_all().await?;
+    let (s, max) = (session.clone(), st.cfg.upload.max_pending_sessions);
+    if !st.store.run(move |db| db.create_upload(&s, max)).await? {
+        Layout::remove_quiet(part).await;
+        return Err(AppError::Unavailable(
+            "too many unfinished uploads, retry later".into(),
+        ));
+    }
 
     // A zero-length upload is complete on creation.
     let file_id = if length == 0 {
@@ -327,14 +333,26 @@ async fn patch_inner(st: AppState, id: String, h: HeaderMap, body: Body) -> AppR
 async fn finalize(st: &AppState, session: &mut UploadSession) -> AppResult<FileMeta> {
     let part = st.layout.upload_path(&session.id);
     let p = part.clone();
-    let sha256 = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
-        let mut f = std::fs::File::open(p)?;
-        let mut h = Sha256::new();
-        std::io::copy(&mut f, &mut h)?;
-        Ok(hex::encode(h.finalize()))
-    })
-    .await
-    .map_err(|e| AppError::Internal(e.into()))??;
+    let (sha256, head) =
+        tokio::task::spawn_blocking(move || -> std::io::Result<(String, Vec<u8>)> {
+            use std::io::Read;
+            let mut f = std::fs::File::open(p)?;
+            let mut head = vec![0u8; media::SNIFF_LEN];
+            let mut n = 0;
+            while n < head.len() {
+                match f.read(&mut head[n..])? {
+                    0 => break,
+                    k => n += k,
+                }
+            }
+            head.truncate(n);
+            let mut h = Sha256::new();
+            h.update(&head);
+            std::io::copy(&mut f, &mut h)?;
+            Ok((hex::encode(h.finalize()), head))
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.into()))??;
 
     if let Some(expected) = &session.expected_sha256 {
         if *expected != sha256 {
@@ -347,15 +365,18 @@ async fn finalize(st: &AppState, session: &mut UploadSession) -> AppResult<FileM
         }
     }
 
+    let (kind, content_type) = classify(&head, Some(&session.content_type), &session.name);
     let meta = FileMeta {
         id: paths::new_id(),
         visibility: session.visibility,
         path: session.path.clone(),
         name: session.name.clone(),
-        content_type: session.content_type.clone(),
+        content_type,
         size: session.length,
         sha256,
         created_at: util::now_secs(),
+        kind,
+        thumbnail: st.thumbs.initial_status(kind),
     };
     let dest = st.layout.commit(part, meta.rel_uri()).await?;
     session.file_id = Some(meta.id.clone());
@@ -364,7 +385,8 @@ async fn finalize(st: &AppState, session: &mut UploadSession) -> AppResult<FileM
         Layout::remove_quiet(dest).await;
         return Err(e.into());
     }
-    tracing::info!(id = %meta.id, upload = %session.id, size = meta.size, "resumable upload finalised");
+    tracing::info!(id = %meta.id, upload = %session.id, size = meta.size, kind = ?meta.kind, "resumable upload finalised");
+    st.thumbs.spawn_eager(st, &meta);
     Ok(meta)
 }
 

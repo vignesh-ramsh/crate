@@ -1,15 +1,14 @@
 use std::{
     collections::HashSet,
-    net::SocketAddr,
     sync::{Arc, Mutex},
 };
 
 use axum::{
-    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Request, State},
+    extract::{DefaultBodyLimit, FromRequestParts, MatchedPath, Request, State},
     http::{header, request::Parts, Method},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use sha2::{Digest, Sha256};
@@ -21,6 +20,9 @@ use crate::{
     api::{downloads, files, tus},
     config::Config,
     error::AppError,
+    links::LinkStore,
+    media::Thumbnailer,
+    net::{self, Class, Guards},
     storage::Layout,
     store::Store,
     util,
@@ -30,19 +32,26 @@ use crate::{
 pub struct AppState {
     pub cfg: Arc<Config>,
     pub store: Store,
+    pub links: LinkStore,
     pub layout: Arc<Layout>,
+    pub thumbs: Arc<Thumbnailer>,
+    pub guards: Arc<Guards>,
     keys: Arc<Vec<[u8; 32]>>,
     pub busy: BusySet,
 }
 
 impl AppState {
-    pub fn new(cfg: Config) -> anyhow::Result<Self> {
+    pub async fn new(cfg: Config) -> anyhow::Result<Self> {
         let layout = Layout::init(&cfg.storage_root)?;
         let store = Store::open(&layout.meta_db)?;
+        let links = LinkStore::connect(&cfg.redis_url, &cfg.redis_prefix).await?;
         Ok(Self {
             keys: Arc::new(cfg.key_hashes()),
+            thumbs: Arc::new(Thumbnailer::new(cfg.thumbnail.clone())),
+            guards: Arc::new(Guards::new(&cfg)),
             cfg: Arc::new(cfg),
             store,
+            links,
             layout: Arc::new(layout),
             busy: BusySet::default(),
         })
@@ -61,31 +70,56 @@ impl AppState {
 
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
-        .route("/v1/files", post(files::upload).get(files::list))
+        // Upload bodies are size-checked while streaming, so their buffering
+        // limit is lifted; every other route keeps a small JSON limit.
+        .route(
+            "/v1/files",
+            post(files::upload)
+                .layer(DefaultBodyLimit::disable())
+                .get(files::list),
+        )
         .route("/v1/files/{id}", get(files::get).delete(files::delete))
-        .route("/v1/files/{id}/links", post(downloads::create_link))
+        .route(
+            "/v1/files/{id}/links",
+            post(downloads::create_link).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/v1/files/{id}/thumbnails",
+            post(files::regenerate_thumbnails),
+        )
+        .route("/v1/links/{token}", delete(downloads::revoke_link))
         .route("/v1/uploads", post(tus::create).options(tus::options))
         .route(
             "/v1/uploads/{id}",
             axum::routing::head(tus::head)
                 .patch(tus::patch)
-                .delete(tus::delete),
+                .delete(tus::delete)
+                .layer(DefaultBodyLimit::disable()),
         )
-        // Upload size is enforced while streaming, not by buffering limits.
-        .layer(DefaultBodyLimit::disable())
+        // Layers run bottom-up: guard (allowlist + rate limit) before auth.
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_key,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            (state.clone(), Class::Upload),
+            net::guard,
         ));
 
-    let public = Router::new()
+    let delivery = Router::new()
         .route("/d/{token}", get(downloads::download))
         .route("/d/{token}/{*name}", get(downloads::download))
         .route("/p/{id}", get(downloads::public_file))
         .route("/p/{id}/{*name}", get(downloads::public_file))
-        .route("/healthz", get(|| async { "ok" }));
+        .route_layer(middleware::from_fn_with_state(
+            (state.clone(), Class::Download),
+            net::guard,
+        ));
 
-    api.merge(public)
+    let health = Router::new().route("/healthz", get(healthz));
+
+    api.merge(delivery)
+        .merge(health)
         .layer(
             TraceLayer::new_for_http()
                 // Log the route template, never the raw URI (it contains tokens).
@@ -102,6 +136,13 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+async fn healthz(State(st): State<AppState>) -> Response {
+    match st.links.ping().await {
+        Ok(()) => "ok".into_response(),
+        Err(e) => AppError::from(e).into_response(),
+    }
+}
+
 async fn require_api_key(State(st): State<AppState>, req: Request, next: Next) -> Response {
     // tus clients probe capabilities with an unauthenticated OPTIONS.
     if req.method() == Method::OPTIONS {
@@ -116,40 +157,35 @@ async fn require_api_key(State(st): State<AppState>, req: Request, next: Next) -
     if ok {
         next.run(req).await
     } else {
+        let ip = req
+            .extensions()
+            .get::<net::ClientIp>()
+            .map(|c| c.0.to_string())
+            .unwrap_or_default();
+        tracing::warn!(%ip, "rejected request with missing or invalid API key");
         AppError::Unauthorized.into_response()
     }
 }
 
-/// Identifies the client that redeems a download link: SHA-256 of
-/// (IP, User-Agent), or of the User-Agent alone when `link.bind_ip = false`.
+/// Identifies the client redeeming a one-time link: SHA-256 of
+/// (client IP, User-Agent), or of the User-Agent alone when `link.bind_ip = false`.
 pub struct ClientFingerprint(pub String);
 
 impl FromRequestParts<AppState> for ClientFingerprint {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
-        let ip = if st.cfg.trust_proxy_headers {
-            parts
-                .headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        } else {
-            None
-        }
-        .or_else(|| {
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|c| c.0.ip().to_string())
-        })
-        .unwrap_or_default();
+        let ip = net::resolve_client_ip(&parts.headers, &parts.extensions, &st.cfg.trusted_proxies);
         let ua = parts
             .headers
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let ip = if st.cfg.link.bind_ip { ip.as_str() } else { "" };
+        let ip = if st.cfg.link.bind_ip {
+            ip.to_string()
+        } else {
+            String::new()
+        };
         Ok(ClientFingerprint(util::sha256_hex(format!("{ip}\n{ua}"))))
     }
 }
