@@ -1,0 +1,44 @@
+# crate-vault configuration. Every key is optional except api_key_hashes.
+# Load with: crate-vault serve --config /etc/crate-vault/config.toml
+# Env overrides: CRATE_LISTEN, CRATE_STORAGE_ROOT, CRATE_PUBLIC_BASE_URL, CRATE_API_KEY_HASHES
+
+# Keep the app on loopback; nginx is its only client.
+listen = "127.0.0.1:8088"
+
+# Vault root; public/ and private/ are created inside it. "~" is expanded.
+storage_root = "~/crate-vault"
+
+# The URL clients use (nginx). Used to build links and tus Location headers.
+public_base_url = "https://files.example.com"
+
+# Must match the nginx `internal` locations (/_vault/public/, /_vault/private/).
+internal_prefix = "/_vault"
+
+# "x-accel" = nginx serves the bytes (production)
+# "direct"  = the app streams the file itself, with Range support (dev, no nginx)
+delivery = "x-accel"
+
+# SHA-256 of each API key. Generate one with: crate-vault gen-key
+api_key_hashes = [
+  # "3b5d...e9",
+]
+
+# Trust X-Real-IP from nginx (needed for IP-bound links). Only with a loopback `listen`.
+trust_proxy_headers = true
+
+# How often expired tokens and abandoned uploads are cleaned up.
+gc_interval_secs = 60
+
+[link]
+default_ttl_secs = 300        # an unused link dies after this
+max_ttl_secs = 86400          # the most a caller may ask for
+# "bound":  first GET claims the link for that client (IP + User-Agent); only
+#           that client may re-request it (Range / resume) during the resume window.
+# "strict": first GET deletes the link (no resume after a broken download).
+mode = "bound"
+resume_window_secs = 3600
+bind_ip = true                # false = bind to User-Agent only (mobile clients that change IP)
+
+[upload]
+max_file_size = 10737418240   # 10 GiB, for multipart and tus. Keep nginx client_max_body_size >= this.
+session_ttl_secs = 86400      # an unfinished tus upload expires after this much idle time

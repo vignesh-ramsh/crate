@@ -1,0 +1,41 @@
+[Unit]
+Description=crate-vault file storage server
+After=network.target
+
+[Service]
+Type=simple
+User=crate
+Group=crate
+ExecStart=/usr/local/bin/crate-vault serve --config /etc/crate-vault/config.toml
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+# Files 0640 / dirs 0750 so the nginx user (in group crate) can read them.
+UMask=0027
+
+# Hardening: the process can only write inside the vault.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/srv/crate-vault
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
