@@ -39,7 +39,9 @@ pub struct LinkRecord {
     pub file_id: String,
     #[serde(flatten)]
     pub variant: Variant,
-    pub disposition: Disposition,
+    /// Chosen when the link was created; `None` = show in the browser when the type is safe to.
+    #[serde(default)]
+    pub disposition: Option<Disposition>,
     pub one_time: bool,
     pub expires_at: u64,
 }
@@ -145,6 +147,29 @@ impl LinkStore {
             .await?;
         // A record we cannot parse is treated as absent (fail closed).
         Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+    }
+
+    /// Read-only look at a link, for the status endpoint: never claims or consumes it.
+    /// Returns the record, whether a client has claimed it, and the seconds left.
+    pub async fn inspect(&self, hash: &str) -> redis::RedisResult<Option<(LinkRecord, bool, i64)>> {
+        let mut conn = self.conn.clone();
+        let key = self.key(hash);
+        let (fields, ttl): (Vec<Option<String>>, i64) = redis::pipe()
+            .cmd("HMGET")
+            .arg(&key)
+            .arg("data")
+            .arg("fp")
+            .cmd("TTL")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await?;
+        let Some(data) = fields.first().cloned().flatten() else {
+            return Ok(None);
+        };
+        let claimed = fields.get(1).is_some_and(|f| f.is_some());
+        Ok(serde_json::from_str(&data)
+            .ok()
+            .map(|rec| (rec, claimed, ttl.max(0))))
     }
 
     pub async fn revoke(&self, hash: &str) -> redis::RedisResult<bool> {

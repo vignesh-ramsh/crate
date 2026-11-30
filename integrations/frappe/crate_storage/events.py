@@ -1,9 +1,17 @@
-"""Doc events for the File doctype: copy new files into crate-vault, delete them when the File is deleted."""
+"""Doc events for the File doctype: copy new files into crate-vault, delete them when the last File that
+uses them is deleted.
+
+Frappe's own identifier of a file is its `file_url` (e.g. `/private/files/vp.jpeg`). It is passed to
+crate-vault as the file's `id`, so the stored file can be addressed by it from then on. Frappe lets
+several File documents share one `file_url` (identical content is stored once); uploading the same id
+with the same content again simply returns the file that is already there.
+"""
 import os
 
 import frappe
 
 from . import common
+from .crate_client import CrateError
 
 
 def after_insert(doc, method=None):
@@ -25,28 +33,28 @@ def push_to_crate(file_name: str):
     if not os.path.exists(local):
         frappe.log_error(f"crate_storage: {local} not found", "crate_storage")
         return
-    crate = common.client()
-    private = bool(doc.is_private)
-    path = common.vault_path(doc)
-    if os.path.getsize(local) > common.large_file_bytes():
-        meta = crate.upload_resumable(path, local, private=private, filename=doc.file_name)
-    else:
-        meta = crate.upload(path, local, private=private, filename=doc.file_name)
-    frappe.db.set_value("File", file_name, "crate_file_id", meta["id"], update_modified=False)
+    # Resumable by default: a failed or interrupted job continues where it stopped when it is retried.
+    meta = common.client().upload(
+        common.vault_path(doc), local, id=doc.file_url, private=bool(doc.is_private), filename=doc.file_name,
+    )
+    frappe.db.set_value("File", file_name, "crate_file_id", meta["file_id"], update_modified=False)
     frappe.db.commit()
 
 
 def on_trash(doc, method=None):
     fid = doc.get("crate_file_id")
-    if fid and common.enabled():
-        frappe.enqueue("crate_storage.events.delete_from_crate", queue="short", crate_file_id=fid,
-                       enqueue_after_commit=True)
+    if not fid or not common.enabled():
+        return
+    # Another File document may point at the same stored file (shared file_url): keep it for that one.
+    if frappe.db.count("File", {"crate_file_id": fid, "name": ["!=", doc.name]}):
+        return
+    frappe.enqueue("crate_storage.events.delete_from_crate", queue="short", crate_file_id=fid,
+                   enqueue_after_commit=True)
 
 
 def delete_from_crate(crate_file_id: str):
-    from .crate_client import CrateError
     try:
-        common.client().delete(crate_file_id)
+        common.client().delete(crate_file_id)    # soft delete: the server purges it after its retention period
     except CrateError as e:
         if e.status != 404:  # already gone is fine
             raise

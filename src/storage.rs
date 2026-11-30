@@ -89,12 +89,8 @@ impl Layout {
                 .recursive(true)
                 .mode(DIR_MODE)
                 .create(parent)?;
-            if dest.exists() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "destination exists",
-                ));
-            }
+            // The id was reserved in the metadata first, so nobody else can be writing this path;
+            // a leftover from a crashed attempt is simply replaced (rename is atomic).
             fs::set_permissions(&staged, fs::Permissions::from_mode(FILE_MODE))?;
             fs::rename(&staged, &dest)?;
             fs::File::open(parent)?.sync_all()?;

@@ -104,9 +104,99 @@ fn validate_segment(seg: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// File and upload ids are UUIDv4 rendered as 32 lowercase hex characters.
+/// Parses a UUIDv4 in simple (32 hex) or hyphenated (8-4-4-4-12) form, in any letter case, and
+/// returns the canonical form: 32 lowercase hex characters. Anything else (including UUIDs of
+/// other versions, and md5/sha-style hex) is `None`.
+pub fn parse_file_id(s: &str) -> Option<String> {
+    let hex: String = match s.len() {
+        32 => s.to_ascii_lowercase(),
+        36 => {
+            let b = s.as_bytes();
+            if [8, 13, 18, 23].iter().any(|&i| b[i] != b'-') {
+                return None;
+            }
+            s.replace('-', "").to_ascii_lowercase()
+        }
+        _ => return None,
+    };
+    let b = hex.as_bytes();
+    let ok = b.len() == 32
+        && b.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        && b[12] == b'4'
+        && matches!(b[16], b'8' | b'9' | b'a' | b'b');
+    ok.then_some(hex)
+}
+
+/// True for the canonical file-id form produced by [`new_id`].
 pub fn is_file_id(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    parse_file_id(s).is_some_and(|canon| canon == s)
+}
+
+/// Words that are routes under `/v1/files/`. An id that starts with one (as its first path
+/// segment) could never be reached by the catch-all serve route, so it is refused.
+pub const RESERVED_VERBS: [&str; 7] = [
+    "info",
+    "list",
+    "link",
+    "revoke",
+    "status",
+    "thumbnails",
+    "upload",
+];
+pub const MAX_FOREIGN_ID_BYTES: usize = 512;
+
+/// What a caller's `id` turned out to be.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CallerId {
+    /// No `id` given (or an empty one).
+    None,
+    /// A UUIDv4: becomes the file id itself.
+    FileId(String),
+    /// Anything else: stored as the caller's own (foreign) id, next to a generated file id.
+    Foreign(String),
+}
+
+/// Frappe-style ids such as `/private/files/vp.jpeg` are fine: a foreign id is an opaque string
+/// that never touches the filesystem, so slashes, spaces and Unicode are all allowed. It is
+/// matched exactly (case-sensitive, leading slash significant).
+pub fn classify_caller_id(raw: Option<&str>) -> Result<CallerId, AppError> {
+    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+        return Ok(CallerId::None);
+    };
+    if let Some(fid) = parse_file_id(raw) {
+        return Ok(CallerId::FileId(fid));
+    }
+    if raw.len() > MAX_FOREIGN_ID_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "'id' may be at most {MAX_FOREIGN_ID_BYTES} bytes"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::BadRequest(
+            "'id' must not contain control characters".into(),
+        ));
+    }
+    if raw.trim() != raw {
+        return Err(AppError::BadRequest(
+            "'id' must not start or end with whitespace".into(),
+        ));
+    }
+    let first = raw.trim_start_matches('/').split('/').next().unwrap_or("");
+    if RESERVED_VERBS.contains(&first) {
+        return Err(AppError::BadRequest(format!(
+            "'id' must not start with the reserved word '{first}' ({})",
+            RESERVED_VERBS.join(", ")
+        )));
+    }
+    Ok(CallerId::Foreign(raw.to_owned()))
+}
+
+/// Like [`normalize_path`], but the root (`""`, `/`) is allowed. For browsing.
+pub fn normalize_folder(raw: &str) -> Result<String, AppError> {
+    if raw.trim().trim_matches('/').is_empty() {
+        return Ok(String::new());
+    }
+    normalize_path(raw)
 }
 
 pub fn new_id() -> String {
@@ -179,6 +269,86 @@ mod tests {
             "public/a/f7/f74d3a8c9e0b4f6a8d2c1e5b7a9f0c3d.md.jpg"
         );
         assert!(is_file_id(&new_id()));
+    }
+
+    #[test]
+    fn file_id_forms() {
+        let canon = "f74d3a8c9e0b4f6a8d2c1e5b7a9f0c3d";
+        assert_eq!(parse_file_id(canon).as_deref(), Some(canon));
+        assert_eq!(
+            parse_file_id("F74D3A8C-9E0B-4F6A-8D2C-1E5B7A9F0C3D").as_deref(),
+            Some(canon)
+        );
+        assert_eq!(
+            parse_file_id("f74d3a8c-9e0b-4f6a-8d2c-1e5b7a9f0c3d").as_deref(),
+            Some(canon)
+        );
+        // not v4: version nibble, variant nibble, md5-style hex, wrong separators, wrong length
+        assert_eq!(parse_file_id("f74d3a8c9e0b1f6a8d2c1e5b7a9f0c3d"), None);
+        assert_eq!(parse_file_id("f74d3a8c9e0b4f6a0d2c1e5b7a9f0c3d"), None);
+        assert_eq!(parse_file_id("d41d8cd98f00b204e9800998ecf8427e"), None);
+        assert_eq!(parse_file_id("f74d3a8c_9e0b_4f6a_8d2c_1e5b7a9f0c3d"), None);
+        assert_eq!(parse_file_id("f74d3a8c9e0b4f6a8d2c1e5b7a9f0c3"), None);
+        assert!(is_file_id(canon) && !is_file_id("F74D3A8C9E0B4F6A8D2C1E5B7A9F0C3D"));
+        assert!(is_file_id(&new_id()));
+    }
+
+    #[test]
+    fn caller_ids() {
+        use CallerId::{FileId, Foreign};
+        assert_eq!(classify_caller_id(Option::None).unwrap(), CallerId::None);
+        assert_eq!(classify_caller_id(Some("")).unwrap(), CallerId::None);
+        assert_eq!(
+            classify_caller_id(Some("F74D3A8C-9E0B-4F6A-8D2C-1E5B7A9F0C3D")).unwrap(),
+            FileId("f74d3a8c9e0b4f6a8d2c1e5b7a9f0c3d".into())
+        );
+        // Frappe file_url values, spaces, Unicode, non-v4 UUID/hex shapes, 43-char token lookalikes: all fine
+        for ok in [
+            "/private/files/vp.jpeg",
+            "/files/My File (1).pdf",
+            "files/x.jpg",
+            "अब.pdf",
+            "INV-2026/0042",
+            "d41d8cd98f00b204e9800998ecf8427e",
+            "123e4567-e89b-12d3-a456-426614174000",
+            &"a".repeat(43),
+            "https://example.com/a.png",
+        ] {
+            assert_eq!(
+                classify_caller_id(Some(ok)).unwrap(),
+                Foreign(ok.into()),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "info",
+            "list/x",
+            "/status/abc",
+            "//upload/1",
+            " lead",
+            "trail ",
+            "a\nb",
+            "a\0b",
+        ] {
+            assert!(
+                classify_caller_id(Some(bad)).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+        assert!(classify_caller_id(Some(&"x".repeat(513))).is_err());
+        assert_eq!(
+            classify_caller_id(Some("information/x")).unwrap(),
+            Foreign("information/x".into())
+        );
+    }
+
+    #[test]
+    fn folders() {
+        assert_eq!(normalize_folder("").unwrap(), "");
+        assert_eq!(normalize_folder("/").unwrap(), "");
+        assert_eq!(normalize_folder("/payroll").unwrap(), "payroll");
+        assert_eq!(normalize_folder("payroll/").unwrap(), "payroll");
+        assert!(normalize_folder("../x").is_err());
     }
 
     #[test]

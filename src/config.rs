@@ -168,6 +168,26 @@ impl Default for ThumbnailConfig {
     }
 }
 
+/// Soft-deleted files are kept (hidden) for a while, then removed for good by a background job.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PurgeConfig {
+    /// `false` keeps soft-deleted files forever.
+    pub enabled: bool,
+    /// Days between a soft delete and the permanent removal of the bytes and metadata.
+    /// `0` = removed by the next job run.
+    pub retention_days: u64,
+}
+
+impl Default for PurgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention_days: 30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -197,6 +217,7 @@ pub struct Config {
     pub ip_allowlist: IpAllowlistConfig,
     pub rate_limit: RateLimitConfig,
     pub thumbnail: ThumbnailConfig,
+    pub purge: PurgeConfig,
 }
 
 impl Default for Config {
@@ -217,6 +238,7 @@ impl Default for Config {
             ip_allowlist: IpAllowlistConfig::default(),
             rate_limit: RateLimitConfig::default(),
             thumbnail: ThumbnailConfig::default(),
+            purge: PurgeConfig::default(),
         }
     }
 }

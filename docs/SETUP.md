@@ -140,8 +140,9 @@ Want a smaller image without video thumbnails? Run `docker compose build --build
 scripts/smoke-test.sh http://127.0.0.1:8080 <your-api-key>
 ```
 
-You should see `all checks passed`. The test uploads a small image, checks that the default link serves a
-thumbnail and an explicit request serves the original, checks Range and one-time behaviour, and cleans up.
+You should see `all checks passed`. The test uploads a small image under an id of its own, checks that the
+default link serves a thumbnail and that the original must be asked for, that a private file is never served by
+its id, Range, one-time behaviour, `status`, revoke, and soft delete, and cleans up after itself.
 
 At this point the service listens only on `127.0.0.1:8080`. Next, put HTTPS in front of it.
 
@@ -390,6 +391,7 @@ variables (`CRATE_*`) override the file.
 | Make links single-use or reusable | `link.one_time = true / false` |
 | Let my app choose per link | `link.allow_override = true`, then send `{"one_time": false}` |
 | Allow resuming a one-time download | `link.one_time_mode = "bound"` (default); `"strict"` = one request only |
+| Keep deleted files for a while, then remove them for good | `purge.retention_days = 30` (default), `purge.enabled`. Deleting a file is a soft delete; this background job removes the bytes later. `0` = at the next run. |
 | Change how long links last | `link.default_ttl_secs`, `link.max_ttl_secs` |
 | Allow only my app server to upload | `ip_allowlist.upload = ["203.0.113.10/32"]` |
 | Allow downloads only from the office | `ip_allowlist.download = ["198.51.100.0/24"]` |
@@ -404,8 +406,12 @@ variables (`CRATE_*`) override the file.
 Allowlists and limits are empty/open by default. An empty allowlist means "everyone".
 
 Defaults at a glance: links last 5 minutes, are single-use and bound to the first client for resume; images
-and videos are served as 480 px thumbnails unless the original is requested explicitly; upload rate 10 req/s
-(burst 30), download 20 req/s (burst 60); 10 GiB maximum file size.
+and videos are served as 480 px thumbnails unless the original is requested explicitly; deleted files are kept
+30 days and then purged; upload rate 10 req/s (burst 30), download 20 req/s (burst 60); 10 GiB maximum file size.
+
+The two classes of endpoint: `ip_allowlist.upload` and `rate_limit.upload` apply to everything that needs the API
+key (`/v1/files/...` except serving); `ip_allowlist.download` and `rate_limit.download` apply to serving
+(`GET /v1/files/{token or public id}`).
 
 ---
 
@@ -440,8 +446,13 @@ and videos are served as 480 px thumbnails unless the original is requested expl
 | **413** from the app | File exceeds `upload.max_file_size`. |
 | **507** | Free disk would drop below `upload.min_free_bytes`. Free space or lower the setting. |
 | **503** "link store unavailable" | Valkey/Redis is down or unreachable. Links fail closed by design; they recover on their own when it is back. |
-| A link returns **404** | Expired, already used (one-time), opened by a different client (different IP or browser), or the file was deleted. The server gives the same answer for all of these on purpose. |
-| **409** when asking for a thumbnail | The image or video is corrupt or unsupported. Ask for the original (`"variant":"original"`). After a fix, `POST /v1/files/{id}/thumbnails` renders again. |
+| A link returns **404** | Expired, already used (one-time), opened by a different client (different IP or browser), revoked, or the file was deleted. The server gives the same answer for all of these on purpose; `GET /v1/files/status/<token>` (with the API key) tells you whether the link still exists and whether it was claimed. |
+| `GET /v1/files/<id>` returns **404** for a file that exists | It is **private**: private files are only served through temporary links (`POST /v1/files/link/<id>`). Also check that the id is percent-encoded (`%2F` for each `/`). |
+| **409** on upload | The `id` already exists (an active file or a running upload). After `DELETE`, the caller's id is free at once; a UUID file id stays reserved until the purge job runs. To continue an interrupted resumable upload, `HEAD /v1/files/upload/<your id>` and `PATCH` from its offset (the shipped clients do this). |
+| **400** "must not start with the reserved word" | An id may not start with `info`, `list`, `link`, `revoke`, `status`, `thumbnails` or `upload`: those paths are other endpoints. |
+| **409** when asking for a thumbnail | The image or video is corrupt or unsupported. Ask for the original (`"original": true`). After a fix, `POST /v1/files/thumbnails/<id>` renders again. |
+| Disk usage does not drop after deleting files | Deleting is a **soft delete**: the bytes stay until the purge job removes them after `purge.retention_days` (default 30). Lower it, or set `0`, if you need space back sooner. |
+| Downloads answer **200 with an empty body** | The request went through an Nginx location that ignores `X-Accel-Redirect`. Serving must go through the shipped regex location for `/v1/files/<id>` (`deploy/nginx/crate-vault.locations.conf`); check that it is included and that no other location catches `/v1/files/`. |
 | Upload works, downloads return 404 from Nginx | Nginx cannot read the vault. Docker: both containers must use uid 10001 (the shipped files do). Bare metal: `www-data` must be in group `crate`, and the Nginx `alias` path must equal `storage_root`. |
 | No video thumbnails | The image was built with `WITH_FFMPEG=false`, or ffmpeg is not installed on the host. |
 | Large uploads fail partway | A timeout in a proxy in front of Nginx. Use resumable (tus) uploads, and raise `proxy_read_timeout` / `client_body_timeout` in front. |

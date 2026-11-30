@@ -1,76 +1,31 @@
-//! `POST /v1/files` (multipart), `GET /v1/files`, `GET|DELETE /v1/files/{id}`,
-//! `POST /v1/files/{id}/thumbnails`.
+//! `POST /v1/files` (multipart or resumable), `GET /v1/files/info/{id}`, `GET /v1/files/list`,
+//! `DELETE /v1/files/{id}`, `POST /v1/files/thumbnails/{id}`.
+//!
+//! `{id}` is always either the file id (a UUIDv4) or the caller's own id given at upload.
 
 use axum::{
-    extract::{multipart::Field, Multipart, Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    extract::{multipart::Field, FromRequest, Multipart, Path, Query, Request, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
+use super::{
+    common::{self, check_free_space, find_active, ids_for_new_file, reserve_error, FileView},
+    downloads, tus,
+};
 use crate::{
     app::AppState,
     error::{AppError, AppResult},
     media,
     paths::{self, Visibility},
     storage::{Layout, TempGuard},
-    store::{FileKind, FileMeta, ThumbStatus},
+    store::{Cursor, ThumbStatus, UploadSession},
     util,
 };
-
-#[derive(Debug, Serialize)]
-pub struct FileView {
-    #[serde(flatten)]
-    pub meta: FileMeta,
-    /// Public files only: permanent URL (thumbnail for images/videos).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub public_url: Option<String>,
-    /// Public files only: explicit original.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub original_url: Option<String>,
-}
-
-impl FileView {
-    pub fn new(meta: FileMeta, st: &AppState) -> Self {
-        let (public_url, original_url) = if meta.visibility == Visibility::Public {
-            let base = format!(
-                "{}/p/{}/{}",
-                st.cfg.public_base_url,
-                meta.id,
-                util::url_segment(&meta.name)
-            );
-            (Some(base.clone()), Some(format!("{base}?original=1")))
-        } else {
-            (None, None)
-        };
-        Self {
-            meta,
-            public_url,
-            original_url,
-        }
-    }
-}
-
-/// Uses the sniffed type for media; otherwise the client's type (sanitised)
-/// or a guess from the file name.
-pub fn classify(head: &[u8], client_ct: Option<&str>, name: &str) -> (FileKind, String) {
-    match media::sniff(head) {
-        Some((kind, mime)) => (kind, mime.to_owned()),
-        None => (FileKind::Other, util::content_type_for(client_ct, name)),
-    }
-}
-
-/// Refuses work that would leave less than `min_free_bytes` on the vault disk.
-pub fn check_free_space(st: &AppState, incoming: u64) -> AppResult<()> {
-    let free = fs4::available_space(&st.layout.root)?;
-    if free.saturating_sub(incoming) < st.cfg.upload.min_free_bytes {
-        tracing::warn!(free, incoming, "upload refused: low disk space");
-        return Err(AppError::InsufficientStorage);
-    }
-    Ok(())
-}
 
 struct Staged {
     guard: TempGuard,
@@ -82,16 +37,24 @@ struct Staged {
     sha256: String,
 }
 
-/// Multipart fields: `path` (required), `private` (0/1, default 1), `file`.
-/// The file part is streamed to disk and hashed on the fly; memory use is
-/// constant regardless of file size. Unknown parts are rejected.
-pub async fn upload(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    mut mp: Multipart,
-) -> AppResult<(StatusCode, Json<FileView>)> {
+/// `POST /v1/files`. Two ways in:
+/// * `multipart/form-data` with `path`, `private` (0/1, default 1), `id` (optional) and `file`;
+/// * the resumable (tus) protocol, selected by a `Tus-Resumable` header: creates an upload that is
+///   then filled with `PATCH /v1/files/upload/{id}`.
+pub async fn create(State(st): State<AppState>, req: Request) -> Response {
+    if req.headers().contains_key("tus-resumable") {
+        let headers = req.headers().clone();
+        return tus::wrap(tus::create(st, headers).await);
+    }
+    create_multipart(st, req)
+        .await
+        .unwrap_or_else(|e| e.into_response())
+}
+
+async fn create_multipart(st: AppState, req: Request) -> AppResult<Response> {
     // The request size is a close upper bound of the file size.
-    let incoming = headers
+    let incoming = req
+        .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
         .unwrap_or(0);
@@ -102,23 +65,27 @@ pub async fn upload(
         )));
     }
     check_free_space(&st, incoming)?;
-    let mut path: Option<String> = None;
-    let mut private: Option<String> = None;
-    let mut staged: Option<Staged> = None;
+    let mut mp = Multipart::from_request(req, &())
+        .await
+        .map_err(|e| AppError::BadRequest(format!("invalid multipart request: {e}")))?;
 
+    let (mut path, mut private, mut id): (Option<String>, Option<String>, Option<String>) =
+        (None, None, None);
+    let mut staged: Option<Staged> = None;
     while let Some(field) = mp.next_field().await.map_err(bad_multipart)? {
         match field.name() {
             Some("path") if path.is_none() => path = Some(small_text(field).await?),
             Some("private") if private.is_none() => private = Some(small_text(field).await?),
+            Some("id") if id.is_none() => id = Some(small_text(field).await?),
             Some("file") if staged.is_none() => staged = Some(stage_file(&st, field).await?),
-            Some(n @ ("path" | "private" | "file")) => {
+            Some(n @ ("path" | "private" | "id" | "file")) => {
                 return Err(AppError::BadRequest(format!("duplicate '{n}' part")));
             }
             other => {
                 return Err(AppError::BadRequest(format!(
                     "unexpected part {:?}",
                     other.unwrap_or("")
-                )));
+                )))
             }
         }
     }
@@ -126,31 +93,37 @@ pub async fn upload(
     let mut staged = staged.ok_or_else(|| AppError::BadRequest("missing 'file' part".into()))?;
     let path = paths::normalize_path(path.as_deref().unwrap_or(""))?;
     let visibility = Visibility::from_optional_flag(private.as_deref())?;
-    let (kind, content_type) = classify(&staged.head, staged.client_ct.as_deref(), &staged.name);
+    let (file_id, foreign_id) = ids_for_new_file(id.as_deref())?;
 
-    let meta = FileMeta {
-        id: paths::new_id(),
+    let now = util::now_secs();
+    let session = UploadSession {
+        id: file_id,
+        foreign_id,
         visibility,
         path,
         name: staged.name.clone(),
-        content_type,
-        size: staged.size,
-        sha256: staged.sha256.clone(),
-        created_at: util::now_secs(),
-        kind,
-        thumbnail: st.thumbs.initial_status(kind),
+        content_type: staged.client_ct.clone().unwrap_or_default(),
+        length: staged.size,
+        offset: staged.size,
+        expected_sha256: None,
+        created_at: now,
+        expires_at: now + st.cfg.upload.session_ttl_secs,
     };
-    let dest = st.layout.commit(staged.tmp.clone(), meta.rel_uri()).await?;
-    staged.guard.disarm();
-
-    let m = meta.clone();
-    if let Err(e) = st.store.run(move |s| s.put_file(&m)).await {
-        Layout::remove_quiet(dest).await;
-        return Err(e.into());
+    // Claim the ids first: a duplicate is refused here, atomically, before anything is moved into place.
+    let s = session.clone();
+    if let Some(e) = reserve_error(st.store.run(move |db| db.reserve(&s, usize::MAX)).await?) {
+        return Err(e);
     }
-    tracing::info!(id = %meta.id, size = meta.size, vis = meta.visibility.as_str(), kind = ?meta.kind, "file stored");
-    st.thumbs.spawn_eager(&st, &meta);
-    Ok((StatusCode::CREATED, Json(FileView::new(meta, &st))))
+    staged.guard.disarm();
+    let meta = common::finalize(
+        &st,
+        session,
+        staged.tmp.clone(),
+        staged.sha256.clone(),
+        staged.head.clone(),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(FileView::new(meta, &st))).into_response())
 }
 
 async fn stage_file(st: &AppState, mut field: Field<'_>) -> AppResult<Staged> {
@@ -204,70 +177,155 @@ fn bad_multipart(e: axum::extract::multipart::MultipartError) -> AppError {
     AppError::BadRequest(format!("invalid multipart body: {e}"))
 }
 
-async fn load(st: &AppState, id: String) -> AppResult<FileMeta> {
-    if !paths::is_file_id(&id) {
-        return Err(AppError::NotFound);
-    }
-    st.store
-        .run(move |s| s.get_file(&id))
-        .await?
-        .ok_or(AppError::NotFound)
-}
-
-pub async fn get(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<Json<FileView>> {
-    let meta = load(&st, id).await?;
+/// `GET /v1/files/info/{id}`
+pub async fn info(
+    State(st): State<AppState>,
+    Path(ident): Path<String>,
+) -> AppResult<Json<FileView>> {
+    let meta = find_active(&st, &ident).await?.ok_or(AppError::NotFound)?;
     Ok(Json(FileView::new(meta, &st)))
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
-    path: String,
+    /// Folder to browse: `payroll`, `/payroll`, or empty / `/` for the top level.
+    path: Option<String>,
+    /// `0` or `1` to look at one tree only; absent = both, merged.
     private: Option<String>,
-    #[serde(default)]
-    recursive: bool,
     limit: Option<usize>,
+    cursor: Option<String>,
+    /// `true`: add `thumbnail_url` (a short-lived, reusable link) to images/videos that have a thumbnail.
+    thumbs: Option<String>,
+    /// Thumbnail size for `thumbs` (default: the configured default size).
+    size: Option<String>,
+    ttl_secs: Option<u64>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct FolderView {
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ListResponse {
+    path: String,
+    folders: Vec<FolderView>,
+    files: Vec<FileView>,
+    /// Pass back as `cursor` for the next page; `null` on the last page.
+    next_cursor: Option<String>,
+}
+
+/// `GET /v1/files/list?path=`: the sub-folders and files directly inside a folder, folders first,
+/// each part sorted by name. Deleted and unfinished files are not listed.
 pub async fn list(
     State(st): State<AppState>,
     Query(q): Query<ListQuery>,
-) -> AppResult<Json<Vec<FileView>>> {
-    let path = paths::normalize_path(&q.path)?;
-    let vis = Visibility::from_optional_flag(q.private.as_deref())?;
-    let limit = q.limit.unwrap_or(1000).clamp(1, 10_000);
-    let rows = st
+) -> AppResult<Json<ListResponse>> {
+    let path = paths::normalize_folder(q.path.as_deref().unwrap_or(""))?;
+    let vis = match q.private.as_deref() {
+        None | Some("") => None,
+        Some(v) => Some(Visibility::from_flag(v)?),
+    };
+    let cursor = match q.cursor.as_deref() {
+        None | Some("") => None,
+        Some(c) => {
+            Some(Cursor::decode(c).ok_or_else(|| AppError::BadRequest("invalid cursor".into()))?)
+        }
+    };
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let want_thumbs = common::flag(&q.thumbs);
+    let size = q
+        .size
+        .clone()
+        .unwrap_or_else(|| st.thumbs.default_size().to_owned());
+    if want_thumbs && !st.thumbs.is_size(&size) {
+        return Err(AppError::BadRequest(format!(
+            "unknown size, available: {}",
+            st.thumbs.size_names().join(", ")
+        )));
+    }
+    let ttl = q.ttl_secs.unwrap_or(st.cfg.link.default_ttl_secs);
+    if ttl == 0 || ttl > st.cfg.link.max_ttl_secs {
+        return Err(AppError::BadRequest(format!(
+            "ttl_secs must be in 1..={}",
+            st.cfg.link.max_ttl_secs
+        )));
+    }
+
+    let p = path.clone();
+    let page = st
         .store
-        .run(move |s| s.list_files(vis, &path, q.recursive, limit))
+        .run(move |s| s.list(&p, vis, cursor.as_ref(), limit))
         .await?;
-    Ok(Json(
-        rows.into_iter().map(|m| FileView::new(m, &st)).collect(),
-    ))
+
+    let mut files = Vec::with_capacity(page.files.len());
+    for meta in page.files {
+        let mut view = FileView::new(meta, &st);
+        if want_thumbs
+            && st.thumbs.enabled_for(view.meta.kind)
+            && view.meta.thumbnail == ThumbStatus::Ready
+        {
+            // Only if this size already exists: a listing never starts renders.
+            let rel = view.meta.thumb_rel_uri(&size);
+            if tokio::fs::try_exists(st.layout.abs(&rel))
+                .await
+                .unwrap_or(false)
+            {
+                let variant = crate::links::Variant::Thumbnail { size: size.clone() };
+                let (url, _) =
+                    downloads::mint_link(&st, &view.meta, variant, ttl, false, None).await?;
+                view.thumbnail_url = Some(url);
+            }
+        }
+        files.push(view);
+    }
+    Ok(Json(ListResponse {
+        path,
+        folders: page
+            .folders
+            .into_iter()
+            .map(|f| FolderView {
+                name: f.name,
+                path: f.path,
+            })
+            .collect(),
+        files,
+        next_cursor: page.next_cursor.map(|c| c.encode()),
+    }))
 }
 
-/// Removes metadata first (so no link can resolve any more), then the bytes
-/// and all thumbnails.
-pub async fn delete(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<StatusCode> {
-    if !paths::is_file_id(&id) {
-        return Err(AppError::NotFound);
+/// `DELETE /v1/files/{id}`: **soft delete**. The file disappears at once (lookups, listings, links,
+/// public URLs); the bytes and the metadata row stay until the purge job removes them after
+/// `purge.retention_days`. The caller's own id is free for reuse immediately. If the id belongs to an
+/// upload that is still running, the upload is aborted instead.
+pub async fn delete(
+    State(st): State<AppState>,
+    Path(ident): Path<String>,
+) -> AppResult<StatusCode> {
+    let i = ident.clone();
+    if let Some(session) = st.store.run(move |s| s.find_upload(&i)).await? {
+        common::release(&st, &session.id, st.layout.upload_path(&session.id)).await;
+        tracing::info!(file_id = %session.id, "upload aborted");
+        return Ok(StatusCode::NO_CONTENT);
     }
-    let meta = st
-        .store
-        .run(move |s| s.delete_file(&id))
+    let meta = find_active(&st, &ident).await?.ok_or(AppError::NotFound)?;
+    let (id, now) = (meta.id.clone(), util::now_secs());
+    st.store
+        .run(move |s| s.soft_delete(&id, now))
         .await?
         .ok_or(AppError::NotFound)?;
-    Layout::remove_quiet(st.layout.abs(&meta.rel_uri())).await;
-    st.thumbs.remove_all(&st.layout, &meta).await;
-    tracing::info!(id = %meta.id, "file deleted");
+    tracing::info!(file_id = %meta.id, "file soft-deleted");
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Drops all thumbnails of a file and renders the default size again
-/// (e.g. after changing thumbnail settings, or to retry a failed render).
+/// `POST /v1/files/thumbnails/{id}`: drop all thumbnails of a file and render the default size again
+/// (after changing thumbnail settings, or to retry a failed render).
 pub async fn regenerate_thumbnails(
     State(st): State<AppState>,
-    Path(id): Path<String>,
+    Path(ident): Path<String>,
 ) -> AppResult<Json<FileView>> {
-    let meta = load(&st, id).await?;
+    let meta = find_active(&st, &ident).await?.ok_or(AppError::NotFound)?;
     if !st.thumbs.enabled_for(meta.kind) {
         return Err(AppError::BadRequest("this file has no thumbnails".into()));
     }
@@ -280,6 +338,8 @@ pub async fn regenerate_thumbnails(
         .ok_or(AppError::NotFound)?;
     let size = st.thumbs.default_size().to_owned();
     let _ = st.thumbs.ensure(&st, &meta, &size).await;
-    let meta = load(&st, meta.id).await?;
+    let meta = find_active(&st, &meta.id)
+        .await?
+        .ok_or(AppError::NotFound)?;
     Ok(Json(FileView::new(meta, &st)))
 }

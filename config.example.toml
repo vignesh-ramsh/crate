@@ -10,7 +10,7 @@
 listen = "127.0.0.1:8088"
 
 # Vault root; public/ and private/ are created inside it. "~" is expanded.
-#   <root>/<public|private>/<path, max 3 levels>/<first 2 id chars>/<uuid>
+#   <root>/<public|private>/<path, max 3 levels>/<first 2 file-id chars>/<file id (UUIDv4)>
 storage_root = "~/crate-vault"
 
 # The URL clients use (nginx). Used to build links and tus Location headers.
@@ -64,7 +64,7 @@ min_free_bytes = 1073741824   # refuse uploads that would leave less free disk
 # CIDR allowlists; an empty list means open to everyone.
 [ip_allowlist]
 upload = []                   # whole /v1 API, e.g. ["10.0.0.0/8", "2001:db8::/32"]
-download = []                 # /d/ links and /p/ public files
+download = []                 # serving: GET /v1/files/{token or public id}
 
 # Token bucket per client IP (IPv6 per /64). per_second = 0 disables.
 [rate_limit]
@@ -85,3 +85,11 @@ eager = true                  # render default_size right after upload
 video = true                  # needs ffmpeg
 ffmpeg_path = "ffmpeg"
 ffmpeg_timeout_secs = 30
+
+[purge]
+# DELETE is a soft delete: the file disappears at once (lookups, listings, links, public URLs) but
+# its bytes and metadata stay for `retention_days`. Then this background job removes them for good.
+# There is no API for it. The caller's own `id` is free again immediately; the file id (UUID) is
+# free once the file is purged.
+enabled = true                # false = keep soft-deleted files forever
+retention_days = 30           # 0 = removed at the next job run (gc_interval_secs)

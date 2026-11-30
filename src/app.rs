@@ -8,7 +8,7 @@ use axum::{
     http::{header, request::Parts, Method},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, head, post},
     Router,
 };
 use sha2::{Digest, Sha256};
@@ -69,34 +69,36 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    // Management API: IP allowlist + rate limit (upload class), then the API key.
+    // (Layers run bottom-up: the guard runs before the key check, so wrong keys are throttled too.)
     let api = Router::new()
-        // Upload bodies are size-checked while streaming, so their buffering
-        // limit is lifted; every other route keeps a small JSON limit.
+        // Upload bodies are size-checked while streaming, so their buffering limit is lifted;
+        // every other route keeps a small JSON limit.
         .route(
             "/v1/files",
-            post(files::upload)
-                .layer(DefaultBodyLimit::disable())
-                .get(files::list),
+            post(files::create)
+                .options(tus::options)
+                .layer(DefaultBodyLimit::disable()),
         )
-        .route("/v1/files/{id}", get(files::get).delete(files::delete))
+        .route("/v1/files/info/{*id}", get(files::info))
+        .route("/v1/files/list", get(files::list))
         .route(
-            "/v1/files/{id}/links",
-            post(downloads::create_link).layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/v1/files/{id}/thumbnails",
+            "/v1/files/thumbnails/{*id}",
             post(files::regenerate_thumbnails),
         )
-        .route("/v1/links/{token}", delete(downloads::revoke_link))
-        .route("/v1/uploads", post(tus::create).options(tus::options))
         .route(
-            "/v1/uploads/{id}",
-            axum::routing::head(tus::head)
+            "/v1/files/link/{*id}",
+            post(downloads::create_link).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/v1/files/revoke/{*x}", delete(downloads::revoke))
+        .route("/v1/files/status/{*x}", get(downloads::status))
+        .route(
+            "/v1/files/upload/{*id}",
+            head(tus::head)
                 .patch(tus::patch)
                 .delete(tus::delete)
                 .layer(DefaultBodyLimit::disable()),
         )
-        // Layers run bottom-up: guard (allowlist + rate limit) before auth.
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_key,
@@ -106,15 +108,24 @@ pub fn build_router(state: AppState) -> Router {
             net::guard,
         ));
 
-    let delivery = Router::new()
-        .route("/d/{token}", get(downloads::download))
-        .route("/d/{token}/{*name}", get(downloads::download))
-        .route("/p/{id}", get(downloads::public_file))
-        .route("/p/{id}/{*name}", get(downloads::public_file))
-        .route_layer(middleware::from_fn_with_state(
+    // `/v1/files/{x}`: GET/HEAD serve a file (no key, download class); DELETE soft-deletes (key, API class).
+    let by_id = get(downloads::serve)
+        .layer(middleware::from_fn_with_state(
             (state.clone(), Class::Download),
             net::guard,
-        ));
+        ))
+        .merge(
+            delete(files::delete)
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    require_api_key,
+                ))
+                .layer(middleware::from_fn_with_state(
+                    (state.clone(), Class::Upload),
+                    net::guard,
+                )),
+        );
+    let delivery = Router::new().route("/v1/files/{*x}", by_id);
 
     let health = Router::new().route("/healthz", get(healthz));
 

@@ -28,3 +28,11 @@ download = { per_second = 20.0, burst = 60 }
 enabled = true
 sizes = { sm = 160, md = 480, lg = 1024 }
 default_size = "md"
+
+[purge]
+# DELETE is a soft delete: the file disappears at once (lookups, listings, links, public URLs) but
+# its bytes and metadata stay for `retention_days`. Then this background job removes them for good.
+# There is no API for it. The caller's own `id` is free again immediately; the file id (UUID) is
+# free once the file is purged.
+enabled = true                # false = keep soft-deleted files forever
+retention_days = 30           # 0 = removed at the next job run (gc_interval_secs)

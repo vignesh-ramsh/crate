@@ -3,10 +3,15 @@
     from crate_client import CrateClient
     crate = CrateClient("https://files.example.com", api_key)
 
-    f = crate.upload("hr/payslips/2026", "/tmp/slip.pdf", private=True)   # -> {"id": ..., ...}
-    link = crate.create_link(f["id"], ttl_secs=120)                      # -> {"url": ..., ...}
+    f = crate.upload("hr/payslips/2026", "/tmp/slip.pdf", id="/private/files/slip.pdf")  # resumable
+    f["file_id"], f["foreign_id"]                                   # ours, and the id you passed
+    link = crate.create_link("/private/files/slip.pdf", ttl_secs=60)   # your id works everywhere
+    link["url"]
 
 Run this on your SERVER. The API key must never reach a browser or mobile app.
+
+Every `id` argument accepts the file id (a UUIDv4) or the id you gave at upload; the client
+percent-encodes it, so ids with slashes, spaces or Unicode are fine.
 """
 
 from __future__ import annotations
@@ -17,13 +22,14 @@ import io
 import mimetypes
 import os
 import time
-from typing import BinaryIO, Optional, Union
-from urllib.parse import urljoin, urlparse
+from typing import BinaryIO, Iterator, Optional, Union
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 
 FileLike = Union[str, os.PathLike, bytes, BinaryIO]
 RETRY_STATUSES = (429, 503)
+TUS = {"Tus-Resumable": "1.0.0"}
 
 
 class CrateError(Exception):
@@ -32,6 +38,11 @@ class CrateError(Exception):
         self.status = status
         self.message = message
         self.retry_after = retry_after
+
+
+def _enc(value: str) -> str:
+    """One whole id (or token, or URL) as a single URL path segment."""
+    return quote(value, safe="")
 
 
 class CrateClient:
@@ -83,107 +94,164 @@ class CrateClient:
             pass
         return fh, filename or os.path.basename(getattr(fh, "name", "") or "file"), size, False
 
-    # ---- files ----------------------------------------------------------------------------
+    # ---- uploading ------------------------------------------------------------------------
 
-    def upload(self, path: str, file: FileLike, *, private: bool = True, filename: Optional[str] = None,
-               content_type: Optional[str] = None) -> dict:
-        """Simple multipart upload. ``requests`` encodes the body in memory, so use
-        :meth:`upload_resumable` for files above roughly 100 MB."""
-        fh, name, _, close = self._open(file, filename)
-        try:
-            ctype = content_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
-            r = self._request("POST", "/v1/files", data={"path": path, "private": "1" if private else "0"},
-                              files={"file": (name, fh, ctype)})
-        finally:
-            if close:
-                fh.close()
-        return self._check(r).json()
+    def upload(self, path: str, file: FileLike, *, id: Optional[str] = None, private: bool = True,
+               filename: Optional[str] = None, content_type: Optional[str] = None,
+               chunk_size: int = 8 * 1024 * 1024, verify_sha256: bool = True, max_retries: int = 5) -> dict:
+        """Resumable (chunked) upload: the default way to store a file. Network errors are retried by
+        asking the server where it stands, so only the missing part is sent again.
 
-    def upload_resumable(self, path: str, file: FileLike, *, private: bool = True, filename: Optional[str] = None,
-                         content_type: Optional[str] = None, chunk_size: int = 8 * 1024 * 1024,
-                         verify_sha256: bool = True, max_retries: int = 5) -> dict:
-        """Chunked tus upload that resumes after network errors. Needs a seekable file or a path."""
+        ``id`` is your own id for the file (optional). If an earlier attempt with the same ``id`` was
+        interrupted, it is **continued**; if that attempt already finished with identical content, the
+        existing file is returned. Different content under an existing ``id`` raises ``CrateError(409)``.
+        Needs a seekable file, a path, or bytes.
+        """
         fh, name, size, close = self._open(file, filename)
         try:
             if size is None:
-                raise ValueError("upload_resumable needs a seekable file, a path or bytes")
+                raise ValueError("upload needs a seekable file, a path or bytes")
+            base, sha = fh.tell(), None
             ctype = content_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
             md = {"path": path, "private": "1" if private else "0", "filename": name, "filetype": ctype}
+            if id:
+                md["id"] = id
             if verify_sha256:
-                h, start = hashlib.sha256(), fh.tell()
+                h = hashlib.sha256()
                 for block in iter(lambda: fh.read(1024 * 1024), b""):
                     h.update(block)
-                fh.seek(start)
-                md["sha256"] = h.hexdigest()
+                fh.seek(base)
+                sha = md["sha256"] = h.hexdigest()
             enc = ",".join(f"{k} {base64.b64encode(v.encode()).decode()}" for k, v in md.items())
-            tus = {"Tus-Resumable": "1.0.0"}
 
-            r = self._request("POST", "/v1/uploads", retries=2,
-                              headers={**tus, "Upload-Length": str(size), "Upload-Metadata": enc})
+            r = self._request("POST", "/v1/files", retries=2,
+                              headers={**TUS, "Upload-Length": str(size), "Upload-Metadata": enc})
+            if r.status_code == 409 and id:
+                return self._continue_upload(id, fh, base, size, sha, chunk_size, max_retries)
             self._check(r, ok=(201,))
-            # Always talk to our own base_url, whatever host the server put in Location.
-            upload_url = urljoin(self.base_url + "/", urlparse(r.headers["Location"]).path)
-            file_id = r.headers.get("Crate-File-Id")
-
-            base, offset, failures = fh.tell(), 0, 0
-            while file_id is None:
-                fh.seek(base + offset)
-                try:
-                    r = self.http.patch(
-                        upload_url, data=fh.read(chunk_size), timeout=self.timeout * 4,
-                        headers={**tus, "Upload-Offset": str(offset), "Content-Type": "application/offset+octet-stream"})
-                    if r.status_code == 409:                      # we are out of sync: ask the server
-                        raise requests.ConnectionError("offset mismatch")
-                    self._check(r, ok=(204,))
-                    offset, failures = int(r.headers["Upload-Offset"]), 0
-                    file_id = r.headers.get("Crate-File-Id")
-                except (requests.ConnectionError, requests.Timeout):
-                    failures += 1
-                    if failures > max_retries:
-                        raise
-                    time.sleep(min(2 ** failures, 15))
-                    h = self._check(self.http.head(upload_url, headers=tus, timeout=self.timeout))
-                    offset = int(h.headers["Upload-Offset"])
-                    file_id = h.headers.get("Crate-File-Id")
-            return self.get(file_id)
+            file_id = r.json()["file_id"]
+            if size == 0:                       # the server completes an empty upload at creation
+                return self.info(file_id)
+            return self._send_chunks(file_id, fh, base, 0, size, chunk_size, max_retries)
         finally:
             if close:
                 fh.close()
 
-    def get(self, file_id: str) -> dict:
-        return self._check(self._request("GET", f"/v1/files/{file_id}", retries=2)).json()
+    def _continue_upload(self, id, fh, base, size, sha, chunk_size, max_retries) -> dict:
+        h = self.http.head(f"{self.base_url}/v1/files/upload/{_enc(id)}", headers=TUS, timeout=self.timeout)
+        if h.status_code == 404:
+            raise CrateError(409, "a file with this id already exists")   # finished (or deleted-and-reserved)
+        self._check(h, ok=(200,))
+        file_id, offset, length = h.headers["Crate-File-Id"], int(h.headers["Upload-Offset"]), int(h.headers["Upload-Length"])
+        if offset == length:                       # the earlier attempt finished: same content?
+            existing = self.info(file_id)
+            if sha and existing["sha256"] == sha:
+                return existing
+            raise CrateError(409, "a file with this id already exists with different content")
+        if length != size:
+            raise CrateError(409, "an unfinished upload with this id has a different size")
+        return self._send_chunks(file_id, fh, base, offset, size, chunk_size, max_retries)
 
-    def list(self, path: str, *, private: bool = True, recursive: bool = False, limit: int = 1000) -> list:
-        r = self._request("GET", "/v1/files", retries=2, params={
-            "path": path, "private": "1" if private else "0", "recursive": str(recursive).lower(), "limit": limit})
+    def _send_chunks(self, file_id: str, fh, base: int, offset: int, size: int, chunk_size: int, max_retries: int) -> dict:
+        url, failures = f"{self.base_url}/v1/files/upload/{file_id}", 0
+        done = False
+        while not done:
+            fh.seek(base + offset)
+            try:
+                r = self.http.patch(
+                    url, data=fh.read(chunk_size), timeout=self.timeout * 4,
+                    headers={**TUS, "Upload-Offset": str(offset), "Content-Type": "application/offset+octet-stream"})
+                if r.status_code == 409 and "Upload-Offset mismatch" in r.text:
+                    raise requests.ConnectionError("offset mismatch")       # out of sync: ask the server
+                self._check(r, ok=(204,))
+                offset, failures = int(r.headers["Upload-Offset"]), 0
+                done = r.headers.get("Crate-File-Id") is not None
+            except (requests.ConnectionError, requests.Timeout):
+                failures += 1
+                if failures > max_retries:
+                    raise
+                time.sleep(min(2 ** failures, 15))
+                h = self.http.head(url, headers=TUS, timeout=self.timeout)
+                self._check(h, ok=(200,))
+                offset = int(h.headers["Upload-Offset"])
+                done = offset == size and "Upload-Expires" not in h.headers   # finished
+        return self.info(file_id)
+
+    def upload_multipart(self, path: str, file: FileLike, *, id: Optional[str] = None, private: bool = True,
+                         filename: Optional[str] = None, content_type: Optional[str] = None) -> dict:
+        """One-request upload (not resumable). ``requests`` encodes the body in memory: for small files only."""
+        fh, name, _, close = self._open(file, filename)
+        try:
+            ctype = content_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
+            data = {"path": path, "private": "1" if private else "0"}
+            if id:
+                data["id"] = id
+            r = self._request("POST", "/v1/files", data=data, files={"file": (name, fh, ctype)})
+        finally:
+            if close:
+                fh.close()
         return self._check(r).json()
 
-    def delete(self, file_id: str) -> None:
-        self._check(self._request("DELETE", f"/v1/files/{file_id}", retries=2))
+    # ---- files ----------------------------------------------------------------------------
 
-    def regenerate_thumbnails(self, file_id: str) -> dict:
-        return self._check(self._request("POST", f"/v1/files/{file_id}/thumbnails")).json()
+    def info(self, id: str) -> dict:
+        return self._check(self._request("GET", f"/v1/files/info/{_enc(id)}", retries=2)).json()
+
+    def list(self, path: str = "", *, private: Optional[bool] = None, limit: Optional[int] = None,
+             cursor: Optional[str] = None, thumbs: bool = False, size: Optional[str] = None,
+             ttl_secs: Optional[int] = None) -> dict:
+        """One page of a folder: ``{"path", "folders": [{name, path}], "files": [...], "next_cursor"}``.
+        Folders come first, then files, each sorted by name."""
+        params: dict = {"path": path}
+        if private is not None:
+            params["private"] = "1" if private else "0"
+        for k, v in (("limit", limit), ("cursor", cursor), ("size", size), ("ttl_secs", ttl_secs)):
+            if v is not None:
+                params[k] = v
+        if thumbs:
+            params["thumbs"] = "true"
+        return self._check(self._request("GET", "/v1/files/list", retries=2, params=params)).json()
+
+    def iter_files(self, path: str = "", **kw) -> Iterator[dict]:
+        """Every file directly inside a folder, across pages."""
+        cursor = None
+        while True:
+            page = self.list(path, cursor=cursor, **kw)
+            yield from page["files"]
+            cursor = page["next_cursor"]
+            if not cursor:
+                return
+
+    def delete(self, id: str) -> None:
+        """Soft delete: gone at once for everyone; the server removes the bytes after its retention period."""
+        self._check(self._request("DELETE", f"/v1/files/{_enc(id)}", retries=2))
+
+    def regenerate_thumbnails(self, id: str) -> dict:
+        return self._check(self._request("POST", f"/v1/files/thumbnails/{_enc(id)}")).json()
 
     # ---- links ----------------------------------------------------------------------------
 
-    def create_link(self, file_id: str, *, ttl_secs: Optional[int] = None, one_time: Optional[bool] = None,
+    def create_link(self, id: str, *, ttl_secs: Optional[int] = None, one_time: Optional[bool] = None,
                     original: bool = False, size: Optional[str] = None, disposition: Optional[str] = None) -> dict:
-        """Mint a temporary URL. Images/videos give a thumbnail unless ``original=True``."""
+        """A URL for the file. Private files get a temporary link. A public file gets its permanent URL
+        unless you pass ``ttl_secs`` or ``one_time`` (then it is temporary too). Images/videos give a
+        thumbnail unless ``original=True``."""
         body: dict = {}
         if ttl_secs is not None:
             body["ttl_secs"] = ttl_secs
         if one_time is not None:
             body["one_time"] = one_time
         if original:
-            body["variant"] = "original"
+            body["original"] = True
         if size:
             body["size"] = size
         if disposition:
             body["disposition"] = disposition
-        return self._check(self._request("POST", f"/v1/files/{file_id}/links", retries=2, json=body)).json()
+        return self._check(self._request("POST", f"/v1/files/link/{_enc(id)}", retries=2, json=body)).json()
 
-    def revoke_link(self, token_or_url: str) -> None:
-        token = token_or_url
-        if "/d/" in token_or_url:
-            token = token_or_url.split("/d/", 1)[1].split("/", 1)[0].split("?", 1)[0]
-        self._check(self._request("DELETE", f"/v1/links/{token}"))
+    def revoke(self, token_or_url: str) -> None:
+        self._check(self._request("DELETE", f"/v1/files/revoke/{_enc(token_or_url)}"))
+
+    def status(self, token_or_url: str) -> dict:
+        """Look at a link without using it up: ``valid, permanent, one_time, claimed, expires_in_secs, ...``"""
+        return self._check(self._request("GET", f"/v1/files/status/{_enc(token_or_url)}", retries=2)).json()

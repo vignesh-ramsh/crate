@@ -23,13 +23,14 @@ def get_link(file_name: str, original: int = 0, size: str | None = None, ttl_sec
     fid = doc.get("crate_file_id")
     if not fid:
         frappe.throw(_("This file is not stored in crate-vault"), frappe.DoesNotExistError)
+    # ttl_secs always given: a public file then gets a temporary link too, never an unrevocable permanent URL
     link = common.client().create_link(fid, ttl_secs=int(ttl_secs), original=bool(int(original)), size=size)
     return {"url": link["url"], "expires_at": link["expires_at"]}
 
 
 @frappe.whitelist()
 def download(file_name: str):
-    """Permission check, then redirect the browser to a fresh one-time URL (original file)."""
+    """Permission check, then redirect the browser to a fresh temporary URL (original file)."""
     doc = _file_with_access(file_name)
     if not doc.get("crate_file_id"):
         # Not migrated yet: fall back to Frappe's own handling.

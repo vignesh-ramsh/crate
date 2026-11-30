@@ -1,17 +1,14 @@
-//! Link issuing (`POST /v1/files/{id}/links`), revocation, and file delivery
-//! (`GET /d/{token}`, `GET /p/{id}`).
+//! Temporary links and file delivery.
 //!
-//! In `x-accel` mode the app never touches file bytes on download: it
-//! authorises the request and replies with an empty body plus
-//! `X-Accel-Redirect: /_vault/<visibility>/<path>/<aa>/<file>`. Nginx serves
-//! the file from an `internal` location (sendfile, Range, ETag, If-Range).
+//! * `POST   /v1/files/link/{id}`      create a temporary link (or return the permanent URL of a public file)
+//! * `DELETE /v1/files/revoke/{x}`     revoke a link (`x` = token or the link's URL)
+//! * `GET    /v1/files/status/{x}`     look at a link without using it (API key required)
+//! * `GET    /v1/files/{x}`            serve: `x` = token, URL, or the id of a PUBLIC file
 //!
-//! Images and videos are delivered as **thumbnails by default**. The original
-//! must be asked for explicitly: `"variant": "original"` when creating a
-//! link, or `?original=1` on a public URL. The variant is stored inside the
-//! link, so a thumbnail link can never be turned into an original download.
-
-use std::collections::HashMap;
+//! A private file can only be reached through a temporary link; its id alone yields the same generic
+//! 404 as a missing file. In `x-accel` mode the app never touches file bytes on download: it
+//! authorises the request and answers with an empty body plus `X-Accel-Redirect`; Nginx then sends the
+//! file from an `internal` location (sendfile, Range, ETag, If-Range).
 
 use axum::{
     body::{Body, Bytes},
@@ -24,13 +21,13 @@ use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
+use super::common::{self, find_active, find_public, flag, strip_our_url, token_in};
 use crate::{
     app::{AppState, ClientFingerprint},
     config::Delivery,
     error::{AppError, AppResult},
     links::{Disposition, LinkRecord, Variant},
     media::{self, ThumbError},
-    paths::{self, Visibility},
     store::FileMeta,
     util,
 };
@@ -38,53 +35,116 @@ use crate::{
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkRequest {
+    /// Lifetime of an unused link (default `link.default_ttl_secs`, at most `link.max_ttl_secs`).
     ttl_secs: Option<u64>,
-    /// Single-use (`true`) or reusable until expiry (`false`). Defaults to
-    /// `link.one_time`; only honoured when `link.allow_override = true`.
+    /// Single use (`true`) or reusable until it expires (`false`). Default `link.one_time`.
     one_time: Option<bool>,
-    /// `"thumbnail"` (default for images/videos) or `"original"`.
-    variant: Option<String>,
+    /// `true` = the original file. Default: a thumbnail for images/videos, the file itself otherwise.
+    original: Option<bool>,
     /// Thumbnail size name (default `thumbnail.default_size`).
     size: Option<String>,
+    /// `inline` or `attachment`. Default: show in the browser when the type is safe to.
     disposition: Option<Disposition>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct LinkResponse {
     url: String,
-    expires_at: u64,
-    ttl_secs: u64,
+    /// `true` for the permanent URL of a public file: no expiry, no one-time, cannot be revoked.
+    permanent: bool,
+    expires_at: Option<u64>,
+    ttl_secs: Option<u64>,
     one_time: bool,
-    #[serde(flatten)]
-    variant: Variant,
+    /// `thumbnail` or `original`
+    variant: &'static str,
+    /// Thumbnail size; `null` for the original.
+    size: Option<String>,
+    file_id: String,
+    foreign_id: Option<String>,
 }
 
 fn thumb_err(e: ThumbError, st: &AppState) -> AppError {
     match e {
         ThumbError::NotApplicable => {
-            AppError::BadRequest("this file has no thumbnails; use variant=original".into())
+            AppError::BadRequest("this file has no thumbnails; use \"original\": true".into())
         }
         ThumbError::UnknownSize => AppError::BadRequest(format!(
             "unknown size, available: {}",
             st.thumbs.size_names().join(", ")
         )),
         ThumbError::Failed => AppError::Conflict(
-            "thumbnail could not be generated for this file; use variant=original".into(),
+            "thumbnail could not be generated for this file; use \"original\": true".into(),
         ),
         ThumbError::Internal(e) => AppError::Internal(e),
     }
 }
 
-/// Body (optional JSON):
-/// `{"ttl_secs":300, "one_time":true, "variant":"thumbnail"|"original", "size":"md", "disposition":"inline"}`
+/// Stores a temporary link and returns its URL and expiry. The rendition (thumbnail or original) is
+/// fixed here and can not be changed by whoever holds the URL.
+pub async fn mint_link(
+    st: &AppState,
+    meta: &FileMeta,
+    variant: Variant,
+    ttl: u64,
+    one_time: bool,
+    disposition: Option<Disposition>,
+) -> AppResult<(String, u64)> {
+    let token = util::random_token();
+    let expires_at = util::now_secs() + ttl;
+    let rec = LinkRecord {
+        file_id: meta.id.clone(),
+        variant,
+        disposition,
+        one_time,
+        expires_at,
+    };
+    st.links.put(&util::sha256_hex(&token), &rec, ttl).await?;
+    // The trailing file name is cosmetic (nice for wget/curl -O) and ignored.
+    Ok((
+        format!(
+            "{}/v1/files/{}/{}",
+            st.cfg.public_base_url,
+            token,
+            util::url_segment(&meta.name)
+        ),
+        expires_at,
+    ))
+}
+
+fn permanent_url(
+    st: &AppState,
+    meta: &FileMeta,
+    variant: &Variant,
+    disposition: Option<Disposition>,
+) -> String {
+    let base = common::public_base(st, meta);
+    let mut query: Vec<String> = Vec::new();
+    match variant {
+        Variant::Original if st.thumbs.enabled_for(meta.kind) => query.push("original=true".into()),
+        Variant::Thumbnail { size } if size != st.thumbs.default_size() => {
+            query.push(format!("size={size}"))
+        }
+        _ => {}
+    }
+    if disposition == Some(Disposition::Attachment) {
+        query.push("dwn=true".into());
+    }
+    if query.is_empty() {
+        base
+    } else {
+        format!("{base}?{}", query.join("&"))
+    }
+}
+
+/// `POST /v1/files/link/{id}`. Body (optional JSON, see [`LinkRequest`]).
+///
+/// A public file gets its **permanent URL** unless the body asks for a TTL or for one-time
+/// behaviour (either key, any value); then, like for private files, a temporary link is created.
 pub async fn create_link(
     State(st): State<AppState>,
-    Path(id): Path<String>,
+    Path(ident): Path<String>,
     body: Bytes,
 ) -> AppResult<Json<LinkResponse>> {
-    if !paths::is_file_id(&id) {
-        return Err(AppError::NotFound);
-    }
     let req: LinkRequest = if body.iter().all(u8::is_ascii_whitespace) {
         LinkRequest::default()
     } else {
@@ -108,196 +168,233 @@ pub async fn create_link(
         Some(v) => v,
         None => lc.one_time,
     };
+    let meta = find_active(&st, &ident).await?.ok_or(AppError::NotFound)?;
 
-    let fid = id.clone();
-    let meta = st
-        .store
-        .run(move |s| s.get_file(&fid))
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    let variant = match (req.variant.as_deref(), req.size) {
-        (Some("original"), None) => Variant::Original,
-        (Some("original"), Some(_)) => {
+    let variant = match (req.original.unwrap_or(false), req.size.clone()) {
+        (true, Some(_)) => {
             return Err(AppError::BadRequest(
                 "size only applies to thumbnails".into(),
             ))
         }
-        (Some("thumbnail"), size) | (None, size @ Some(_)) => Variant::Thumbnail {
-            size: size.unwrap_or_else(|| st.thumbs.default_size().to_owned()),
-        },
-        (None, None) if st.thumbs.enabled_for(meta.kind) => Variant::Thumbnail {
+        (true, None) => Variant::Original,
+        (false, Some(size)) => Variant::Thumbnail { size },
+        (false, None) if st.thumbs.enabled_for(meta.kind) => Variant::Thumbnail {
             size: st.thumbs.default_size().to_owned(),
         },
-        (None, None) => Variant::Original,
-        (Some(_), _) => {
-            return Err(AppError::BadRequest(
-                "variant must be 'thumbnail' or 'original'".into(),
-            ))
-        }
+        (false, None) => Variant::Original,
     };
-    // Generate now, so a one-time link is never burnt on a failed render.
+    // Render now, so a one-time link is never burnt on a failed render.
     if let Variant::Thumbnail { size } = &variant {
         st.thumbs
             .ensure(&st, &meta, size)
             .await
             .map_err(|e| thumb_err(e, &st))?;
     }
-    let disposition = req.disposition.unwrap_or(match variant {
-        Variant::Thumbnail { .. } => Disposition::Inline,
-        Variant::Original => Disposition::Attachment,
-    });
-
-    let token = util::random_token();
-    let expires_at = util::now_secs() + ttl;
-    let rec = LinkRecord {
-        file_id: id,
-        variant: variant.clone(),
-        disposition,
-        one_time,
-        expires_at,
+    let (variant_name, size) = match &variant {
+        Variant::Original => ("original", None),
+        Variant::Thumbnail { size } => ("thumbnail", Some(size.clone())),
     };
-    st.links.put(&util::sha256_hex(&token), &rec, ttl).await?;
 
+    let permanent = meta.visibility == crate::paths::Visibility::Public
+        && req.ttl_secs.is_none()
+        && req.one_time.is_none();
+    let (url, permanent_flag, expires_at, ttl_secs, one_time) = if permanent {
+        (
+            permanent_url(&st, &meta, &variant, req.disposition),
+            true,
+            None,
+            None,
+            false,
+        )
+    } else {
+        let (url, exp) = mint_link(&st, &meta, variant, ttl, one_time, req.disposition).await?;
+        (url, false, Some(exp), Some(ttl), one_time)
+    };
     Ok(Json(LinkResponse {
-        // The trailing file name is cosmetic (nice for wget/curl -O) and ignored.
-        url: format!(
-            "{}/d/{}/{}",
-            st.cfg.public_base_url,
-            token,
-            util::url_segment(&meta.name)
-        ),
+        url,
+        permanent: permanent_flag,
         expires_at,
-        ttl_secs: ttl,
+        ttl_secs,
         one_time,
-        variant,
+        variant: variant_name,
+        size,
+        file_id: meta.id,
+        foreign_id: meta.foreign_id,
     }))
 }
 
-/// `DELETE /v1/links/{token}`: revoke a link before it expires.
-pub async fn revoke_link(
-    State(st): State<AppState>,
-    Path(token): Path<String>,
-) -> AppResult<StatusCode> {
-    if !util::looks_like_token(&token) || !st.links.revoke(&util::sha256_hex(&token)).await? {
-        return Err(AppError::NotFound);
+/// `DELETE /v1/files/revoke/{x}`: `x` is the token or the whole link URL (percent-encoded in a path).
+pub async fn revoke(State(st): State<AppState>, Path(x): Path<String>) -> AppResult<StatusCode> {
+    let x = strip_our_url(&x, &st.cfg.public_base_url);
+    if let Some(token) = token_in(x) {
+        if st.links.revoke(&util::sha256_hex(token)).await? {
+            return Ok(StatusCode::NO_CONTENT);
+        }
     }
-    Ok(StatusCode::NO_CONTENT)
+    if find_public(&st, x).await?.is_some() {
+        return Err(AppError::BadRequest(
+            "a permanent public URL cannot be revoked; delete the file instead".into(),
+        ));
+    }
+    Err(AppError::NotFound)
 }
 
-/// `GET|HEAD /d/{token}[/{name}]`. Every failure is the same 404 so a caller
-/// cannot tell unknown, expired, used, foreign and deleted apart.
-pub async fn download(
+#[derive(Debug, Serialize)]
+pub struct StatusResponse {
+    valid: bool,
+    permanent: bool,
+    one_time: bool,
+    /// One-time links: a client has opened it (only that client can use it again, until it expires).
+    claimed: bool,
+    variant: &'static str,
+    size: Option<String>,
+    disposition: Option<Disposition>,
+    expires_at: Option<u64>,
+    expires_in_secs: Option<u64>,
+    file_id: String,
+    foreign_id: Option<String>,
+}
+
+/// `GET /v1/files/status/{x}`: check a link without using it up (needs the API key). Unknown, expired,
+/// revoked and deleted-file links all answer 404.
+pub async fn status(
     State(st): State<AppState>,
-    fp: ClientFingerprint,
-    Path(params): Path<HashMap<String, String>>,
-    req: Request,
-) -> AppResult<Response> {
-    let token = params.get("token").map(String::as_str).unwrap_or_default();
-    if !util::looks_like_token(token) {
-        return Err(AppError::NotFound);
-    }
-    let lc = &st.cfg.link;
-    let consume = req.method() != Method::HEAD;
-    let rec = st
-        .links
-        .redeem(
-            &util::sha256_hex(token),
-            lc.one_time_mode,
-            &fp.0,
-            lc.resume_window_secs,
-            consume,
-        )
-        .await?
-        .ok_or(AppError::NotFound)?;
-    let file_id = rec.file_id.clone();
-    let meta = st
-        .store
-        .run(move |s| s.get_file(&file_id))
-        .await?
-        .ok_or(AppError::NotFound)?;
-    match &rec.variant {
-        Variant::Original => {
-            deliver_original(&st, &meta, rec.disposition, "private, no-store", req).await
-        }
-        Variant::Thumbnail { size } => {
-            let rel = st
-                .thumbs
-                .ensure(&st, &meta, size)
-                .await
-                .map_err(|_| AppError::NotFound)?;
-            deliver_thumb(
-                &st,
-                &meta,
+    Path(x): Path<String>,
+) -> AppResult<Json<StatusResponse>> {
+    let x = strip_our_url(&x, &st.cfg.public_base_url);
+    if let Some(token) = token_in(x) {
+        if let Some((rec, claimed, ttl)) = st.links.inspect(&util::sha256_hex(token)).await? {
+            let meta = find_active(&st, &rec.file_id)
+                .await?
+                .ok_or(AppError::NotFound)?;
+            let (variant, size) = match &rec.variant {
+                Variant::Original => ("original", None),
+                Variant::Thumbnail { size } => ("thumbnail", Some(size.clone())),
+            };
+            return Ok(Json(StatusResponse {
+                valid: true,
+                permanent: false,
+                one_time: rec.one_time,
+                claimed,
+                variant,
                 size,
-                &rel,
-                rec.disposition,
-                "private, no-store",
-                req,
-            )
-            .await
+                disposition: rec.disposition,
+                expires_at: Some(util::now_secs() + ttl as u64),
+                expires_in_secs: Some(ttl as u64),
+                file_id: meta.id,
+                foreign_id: meta.foreign_id,
+            }));
         }
     }
+    let meta = find_public(&st, x).await?.ok_or(AppError::NotFound)?;
+    let thumb = st.thumbs.enabled_for(meta.kind);
+    Ok(Json(StatusResponse {
+        valid: true,
+        permanent: true,
+        one_time: false,
+        claimed: false,
+        variant: if thumb { "thumbnail" } else { "original" },
+        size: thumb.then(|| st.thumbs.default_size().to_owned()),
+        disposition: None,
+        expires_at: None,
+        expires_in_secs: None,
+        file_id: meta.id,
+        foreign_id: meta.foreign_id,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
-pub struct PublicQuery {
+pub struct ServeQuery {
+    /// `true`/`1`: force a download (`Content-Disposition: attachment`).
+    dwn: Option<String>,
+    /// Public ids only: `true`/`1` = the original instead of the thumbnail. (A temporary link has its
+    /// rendition fixed when it was created.)
     original: Option<String>,
+    /// Public ids only: thumbnail size.
     size: Option<String>,
-    inline: Option<String>,
 }
 
-fn flag(v: &Option<String>) -> bool {
-    matches!(v.as_deref(), Some("1" | "true"))
-}
-
-/// `GET|HEAD /p/{id}[/{name}]`: permanent, cacheable URL for public files.
-/// Images/videos: thumbnail (`?size=` to choose), original only with
-/// `?original=1`. Private files are indistinguishable from missing ones.
-pub async fn public_file(
+/// `GET|HEAD /v1/files/{x}`: serve a file. No API key.
+///
+/// `x` is a temporary link (token, optionally followed by a cosmetic `/name`, or the full URL), or the
+/// id of a **public** file (file id or the caller's own id, optionally followed by `/name`). Every
+/// failure is the same generic 404: unknown, expired, used, opened by another client, deleted, private.
+/// Without `dwn`, images, video, audio, PDF and plain text are shown in the browser; anything else
+/// (HTML, SVG, ...) is always sent as a download.
+pub async fn serve(
     State(st): State<AppState>,
-    Path(params): Path<HashMap<String, String>>,
-    Query(q): Query<PublicQuery>,
+    fp: ClientFingerprint,
+    Path(x): Path<String>,
+    Query(q): Query<ServeQuery>,
     req: Request,
 ) -> AppResult<Response> {
-    let id = params.get("id").cloned().unwrap_or_default();
-    if !paths::is_file_id(&id) {
-        return Err(AppError::NotFound);
+    let x = strip_our_url(&x, &st.cfg.public_base_url).to_owned();
+    let dwn = flag(&q.dwn);
+
+    if let Some(token) = token_in(&x) {
+        let lc = &st.cfg.link;
+        let consume = req.method() != Method::HEAD;
+        let rec = st
+            .links
+            .redeem(
+                &util::sha256_hex(token),
+                lc.one_time_mode,
+                &fp.0,
+                lc.resume_window_secs,
+                consume,
+            )
+            .await?;
+        // A value that has the shape of a token but is not one may still be someone's own id: fall through.
+        if let Some(rec) = rec {
+            let meta = find_active(&st, &rec.file_id)
+                .await?
+                .ok_or(AppError::NotFound)?;
+            let disp = if dwn {
+                Disposition::Attachment
+            } else {
+                rec.disposition.unwrap_or(Disposition::Inline)
+            };
+            return match &rec.variant {
+                Variant::Original => {
+                    deliver_original(&st, &meta, disp, "private, no-store", req).await
+                }
+                Variant::Thumbnail { size } => {
+                    let rel = st
+                        .thumbs
+                        .ensure(&st, &meta, size)
+                        .await
+                        .map_err(|_| AppError::NotFound)?;
+                    deliver_thumb(&st, &meta, size, &rel, disp, "private, no-store", req).await
+                }
+            };
+        }
     }
-    let meta = st
-        .store
-        .run(move |s| s.get_file(&id))
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if meta.visibility != Visibility::Public {
-        return Err(AppError::NotFound);
-    }
+
+    // Public file by id. A private file looks exactly like a missing one, API key or not.
+    let meta = find_public(&st, &x).await?.ok_or(AppError::NotFound)?;
     const CACHE: &str = "public, max-age=3600";
+    let disp = if dwn {
+        Disposition::Attachment
+    } else {
+        Disposition::Inline
+    };
     if flag(&q.original) || (q.size.is_none() && !st.thumbs.enabled_for(meta.kind)) {
-        let disp = if flag(&q.inline) {
-            Disposition::Inline
-        } else {
-            Disposition::Attachment
-        };
         return deliver_original(&st, &meta, disp, CACHE, req).await;
     }
     let size = q
         .size
         .unwrap_or_else(|| st.thumbs.default_size().to_owned());
-    if !st.thumbs.is_size(&size) {
-        return Err(thumb_err(ThumbError::UnknownSize, &st));
-    }
     let rel = st
         .thumbs
         .ensure(&st, &meta, &size)
         .await
         .map_err(|e| match e {
             ThumbError::Failed => {
-                AppError::Conflict("thumbnail unavailable; add ?original=1".into())
+                AppError::Conflict("thumbnail unavailable; add original=true".into())
             }
             other => thumb_err(other, &st),
         })?;
-    deliver_thumb(&st, &meta, &size, &rel, Disposition::Inline, CACHE, req).await
+    deliver_thumb(&st, &meta, &size, &rel, disp, CACHE, req).await
 }
 
 async fn deliver_original(

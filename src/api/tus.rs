@@ -1,18 +1,20 @@
-//! Resumable / chunked uploads implementing the tus 1.0.0 core protocol plus
-//! the `creation`, `termination` and `expiration` extensions, so stock
-//! clients (tus-js-client, Uppy, tus-py-client, ...) work unchanged.
+//! Resumable (chunked) uploads: the tus 1.0.0 protocol (core + creation + termination + expiration),
+//! so stock clients (tus-js-client, Uppy, tus-py-client, ...) work unchanged.
 //!
 //! ```text
-//! POST   /v1/uploads        Upload-Length, Upload-Metadata  -> 201 Location
-//! HEAD   /v1/uploads/{id}   -> Upload-Offset (where to resume)
-//! PATCH  /v1/uploads/{id}   Upload-Offset + bytes           -> 204 Upload-Offset
-//! DELETE /v1/uploads/{id}   abort
+//! POST   /v1/files              Tus-Resumable, Upload-Length, Upload-Metadata  -> 201 Location
+//! HEAD   /v1/files/upload/{id}  -> Upload-Offset (where to resume)
+//! PATCH  /v1/files/upload/{id}  Upload-Offset + bytes                          -> 204 Upload-Offset
+//! DELETE /v1/files/upload/{id}  abort
 //! ```
 //!
-//! `Upload-Metadata` keys (values base64): `path` (required), `private`
-//! (`0`/`1`, default `1`), `filename`, `filetype`, `sha256` (optional
-//! end-to-end check). When the last byte arrives the upload is hashed,
-//! verified, moved into the vault and the response carries `Crate-File-Id`.
+//! `Upload-Metadata` keys (values base64): `path` (required), `private` (`0`/`1`, default `1`), `id`
+//! (the caller's own id, optional), `filename`, `filetype`, `sha256` (optional end-to-end check).
+//!
+//! The file id (and the caller's own id) is reserved when the upload is created, so a duplicate is
+//! refused with 409 right away, and an interrupted client can resume knowing only its own id. The file
+//! is invisible (not listed, not served) until the last byte arrives; the final response carries
+//! `Crate-File-Id`.
 
 use std::collections::HashMap;
 
@@ -27,14 +29,16 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
+use super::common::{
+    self, check_free_space, find_active, ids_for_new_file, reserve_error, FileView,
+};
 use crate::{
-    api::files::{check_free_space, classify},
     app::AppState,
     error::{AppError, AppResult},
     media,
     paths::{self, Visibility},
     storage::Layout,
-    store::{FileMeta, UploadSession},
+    store::UploadSession,
     util,
 };
 
@@ -54,7 +58,7 @@ fn finish(b: axum::http::response::Builder) -> AppResult<Response> {
 }
 
 /// Errors from tus endpoints also carry the protocol headers.
-fn tus(r: AppResult<Response>) -> Response {
+pub fn wrap(r: AppResult<Response>) -> Response {
     r.unwrap_or_else(|e| {
         let mut resp = e.into_response();
         let h = resp.headers_mut();
@@ -98,24 +102,16 @@ fn parse_metadata(raw: Option<&HeaderValue>) -> AppResult<HashMap<String, String
     Ok(out)
 }
 
-async fn load_session(st: &AppState, id: &str) -> AppResult<UploadSession> {
-    if !paths::is_file_id(id) {
-        return Err(AppError::NotFound);
-    }
-    let id = id.to_owned();
-    let s = st
-        .store
-        .run(move |s| s.get_upload(&id))
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if util::now_secs() > s.expires_at {
-        return Err(AppError::NotFound);
-    }
-    Ok(s)
+/// The running upload for a file id or the caller's own id (expired ones count as gone).
+async fn load_session(st: &AppState, ident: &str) -> AppResult<Option<UploadSession>> {
+    let i = ident.to_owned();
+    let s = st.store.run(move |db| db.find_upload(&i)).await?;
+    Ok(s.filter(|s| util::now_secs() <= s.expires_at))
 }
 
+/// `OPTIONS /v1/files`: capability discovery (no API key needed).
 pub async fn options(State(st): State<AppState>) -> Response {
-    tus(finish(
+    wrap(finish(
         base(StatusCode::NO_CONTENT)
             .header("tus-version", TUS_VERSION)
             .header("tus-extension", TUS_EXTENSIONS)
@@ -123,11 +119,8 @@ pub async fn options(State(st): State<AppState>) -> Response {
     ))
 }
 
-pub async fn create(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    tus(create_inner(st, headers).await)
-}
-
-async fn create_inner(st: AppState, h: HeaderMap) -> AppResult<Response> {
+/// Creates an upload (called by `POST /v1/files` when `Tus-Resumable` is present).
+pub async fn create(st: AppState, h: HeaderMap) -> AppResult<Response> {
     check_version(&h)?;
     if h.contains_key("upload-defer-length") {
         return Err(AppError::BadRequest(
@@ -146,18 +139,18 @@ async fn create_inner(st: AppState, h: HeaderMap) -> AppResult<Response> {
     let md = parse_metadata(h.get("upload-metadata"))?;
     let path = paths::normalize_path(md.get("path").map(String::as_str).unwrap_or(""))?;
     let visibility = Visibility::from_optional_flag(md.get("private").map(String::as_str))?;
+    let (file_id, foreign_id) = ids_for_new_file(md.get("id").map(String::as_str))?;
     let name = util::sanitize_filename(
         md.get("filename")
             .or(md.get("name"))
             .map(String::as_str)
             .unwrap_or("file"),
     );
-    let content_type = util::content_type_for(
-        md.get("filetype")
-            .or(md.get("content_type"))
-            .map(String::as_str),
-        &name,
-    );
+    let content_type = md
+        .get("filetype")
+        .or(md.get("content_type"))
+        .cloned()
+        .unwrap_or_default();
     let expected_sha256 = match md.get("sha256") {
         Some(s) if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) => {
             Some(s.to_ascii_lowercase())
@@ -171,8 +164,9 @@ async fn create_inner(st: AppState, h: HeaderMap) -> AppResult<Response> {
     };
 
     let now = util::now_secs();
-    let mut session = UploadSession {
-        id: paths::new_id(),
+    let session = UploadSession {
+        id: file_id,
+        foreign_id,
         visibility,
         path,
         name,
@@ -182,69 +176,86 @@ async fn create_inner(st: AppState, h: HeaderMap) -> AppResult<Response> {
         expected_sha256,
         created_at: now,
         expires_at: now + st.cfg.upload.session_ttl_secs,
-        file_id: None,
     };
-    let part = st.layout.upload_path(&session.id);
-    Layout::create_file(&part).await?.sync_all().await?;
     let (s, max) = (session.clone(), st.cfg.upload.max_pending_sessions);
-    if !st.store.run(move |db| db.create_upload(&s, max)).await? {
-        Layout::remove_quiet(part).await;
-        return Err(AppError::Unavailable(
-            "too many unfinished uploads, retry later".into(),
-        ));
+    if let Some(e) = reserve_error(st.store.run(move |db| db.reserve(&s, max)).await?) {
+        return Err(e);
+    }
+    let part = st.layout.upload_path(&session.id);
+    let created = async { Layout::create_file(&part).await?.sync_all().await }.await;
+    if let Err(e) = created {
+        common::release(&st, &session.id, part).await;
+        return Err(e.into());
     }
 
     // A zero-length upload is complete on creation.
-    let file_id = if length == 0 {
-        Some(finalize(&st, &mut session).await?.id)
+    let meta = if length == 0 {
+        common::finalize(
+            &st,
+            session.clone(),
+            part,
+            util::sha256_hex(b""),
+            Vec::new(),
+        )
+        .await?
     } else {
-        None
+        session.as_meta()
     };
-
-    let mut b = base(StatusCode::CREATED)
+    let body =
+        serde_json::to_vec(&FileView::new(meta, &st)).map_err(|e| AppError::Internal(e.into()))?;
+    base(StatusCode::CREATED)
+        .header(header::CONTENT_TYPE, "application/json")
         .header(
             header::LOCATION,
-            format!("{}/v1/uploads/{}", st.cfg.public_base_url, session.id),
+            format!("{}/v1/files/upload/{}", st.cfg.public_base_url, session.id),
         )
-        .header("upload-offset", session.offset)
-        .header("upload-expires", util::http_date(session.expires_at));
-    if let Some(fid) = file_id {
-        b = b.header("crate-file-id", fid);
-    }
-    finish(b)
+        .header("upload-offset", 0)
+        .header("upload-expires", util::http_date(session.expires_at))
+        .header("crate-file-id", &session.id)
+        .body(Body::from(body))
+        .map_err(|e| AppError::Internal(e.into()))
 }
 
+/// `HEAD /v1/files/upload/{id}`: how much does the server already have?
 pub async fn head(
     State(st): State<AppState>,
-    Path(id): Path<String>,
+    Path(ident): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    tus(async {
-        check_version(&headers)?;
-        let s = load_session(&st, &id).await?;
-        let mut b = base(StatusCode::OK)
-            .header("upload-offset", s.offset)
-            .header("upload-length", s.length)
-            .header("upload-expires", util::http_date(s.expires_at))
-            .header(header::CACHE_CONTROL, "no-store");
-        if let Some(fid) = &s.file_id {
-            b = b.header("crate-file-id", fid.as_str());
+    wrap(
+        async {
+            check_version(&headers)?;
+            let b = if let Some(s) = load_session(&st, &ident).await? {
+                base(StatusCode::OK)
+                    .header("upload-offset", s.offset)
+                    .header("upload-length", s.length)
+                    .header("upload-expires", util::http_date(s.expires_at))
+                    .header("crate-file-id", s.id)
+            } else {
+                // Finished already: report it as completely uploaded.
+                let m = find_active(&st, &ident).await?.ok_or(AppError::NotFound)?;
+                base(StatusCode::OK)
+                    .header("upload-offset", m.size)
+                    .header("upload-length", m.size)
+                    .header("crate-file-id", m.id)
+            };
+            finish(b.header(header::CACHE_CONTROL, "no-store"))
         }
-        finish(b)
-    }
-    .await)
+        .await,
+    )
 }
 
+/// `PATCH /v1/files/upload/{id}`: append a chunk at `Upload-Offset`.
 pub async fn patch(
     State(st): State<AppState>,
-    Path(id): Path<String>,
+    Path(ident): Path<String>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    tus(patch_inner(st, id, headers, body).await)
+    wrap(patch_inner(st, ident, headers, body).await)
 }
 
-async fn patch_inner(st: AppState, id: String, h: HeaderMap, body: Body) -> AppResult<Response> {
+async fn patch_inner(st: AppState, ident: String, h: HeaderMap, body: Body) -> AppResult<Response> {
     check_version(&h)?;
     if h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) != Some(OFFSET_CT) {
         return Err(AppError::UnsupportedMediaType(format!(
@@ -254,12 +265,21 @@ async fn patch_inner(st: AppState, id: String, h: HeaderMap, body: Body) -> AppR
     let client_offset = header_u64(&h, "upload-offset")?
         .ok_or_else(|| AppError::BadRequest("Upload-Offset required".into()))?;
 
-    // Lock first, then read the session, so the offset we check is current.
-    let _guard = st.busy.try_acquire(&id).ok_or(AppError::Locked)?;
-    let mut session = load_session(&st, &id).await?;
-    if session.file_id.is_some() {
-        return Err(AppError::Conflict("upload already completed".into()));
-    }
+    let Some(first) = load_session(&st, &ident).await? else {
+        return Err(if find_active(&st, &ident).await?.is_some() {
+            AppError::Conflict("upload already completed".into())
+        } else {
+            AppError::NotFound
+        });
+    };
+    // Lock first, then read the session again, so the offset we check is current.
+    let _guard = st.busy.try_acquire(&first.id).ok_or(AppError::Locked)?;
+    let id = first.id.clone();
+    let mut session = st
+        .store
+        .run(move |db| db.get_upload(&id))
+        .await?
+        .ok_or(AppError::NotFound)?;
     if client_offset != session.offset {
         return Err(AppError::Conflict(format!(
             "Upload-Offset mismatch, server is at {}",
@@ -303,9 +323,14 @@ async fn patch_inner(st: AppState, id: String, h: HeaderMap, body: Body) -> AppR
 
     session.offset += written;
     session.expires_at = util::now_secs() + st.cfg.upload.session_ttl_secs;
-    let s = session.clone();
-    st.store.run(move |db| db.put_upload(&s)).await?;
-
+    let (id, off, exp) = (session.id.clone(), session.offset, session.expires_at);
+    if !st
+        .store
+        .run(move |db| db.update_upload(&id, off, exp))
+        .await?
+    {
+        return Err(AppError::NotFound); // aborted while we were writing
+    }
     if interrupted {
         return Err(AppError::BadRequest(format!(
             "body interrupted, resume from {}",
@@ -313,98 +338,55 @@ async fn patch_inner(st: AppState, id: String, h: HeaderMap, body: Body) -> AppR
         )));
     }
 
-    let file_id = if session.offset == session.length {
-        Some(finalize(&st, &mut session).await?.id)
-    } else {
-        None
-    };
-
     let mut b = base(StatusCode::NO_CONTENT)
         .header("upload-offset", session.offset)
         .header("upload-expires", util::http_date(session.expires_at));
-    if let Some(fid) = file_id {
-        b = b.header("crate-file-id", fid);
+    if session.offset == session.length {
+        let (sha256, head) = hash_part(part.clone()).await?;
+        let meta = common::finalize(&st, session, part, sha256, head).await?;
+        b = b.header("crate-file-id", meta.id);
     }
     finish(b)
 }
 
-/// Hash, verify, move into the vault, and record metadata + session state in
-/// one transaction.
-async fn finalize(st: &AppState, session: &mut UploadSession) -> AppResult<FileMeta> {
-    let part = st.layout.upload_path(&session.id);
-    let p = part.clone();
-    let (sha256, head) =
-        tokio::task::spawn_blocking(move || -> std::io::Result<(String, Vec<u8>)> {
-            use std::io::Read;
-            let mut f = std::fs::File::open(p)?;
-            let mut head = vec![0u8; media::SNIFF_LEN];
-            let mut n = 0;
-            while n < head.len() {
-                match f.read(&mut head[n..])? {
-                    0 => break,
-                    k => n += k,
-                }
+/// SHA-256 of the whole file plus its first bytes (for type detection).
+async fn hash_part(part: std::path::PathBuf) -> AppResult<(String, Vec<u8>)> {
+    tokio::task::spawn_blocking(move || -> std::io::Result<(String, Vec<u8>)> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(part)?;
+        let mut head = vec![0u8; media::SNIFF_LEN];
+        let mut n = 0;
+        while n < head.len() {
+            match f.read(&mut head[n..])? {
+                0 => break,
+                k => n += k,
             }
-            head.truncate(n);
-            let mut h = Sha256::new();
-            h.update(&head);
-            std::io::copy(&mut f, &mut h)?;
-            Ok((hex::encode(h.finalize()), head))
-        })
-        .await
-        .map_err(|e| AppError::Internal(e.into()))??;
-
-    if let Some(expected) = &session.expected_sha256 {
-        if *expected != sha256 {
-            let id = session.id.clone();
-            st.store.run(move |db| db.delete_upload(&id)).await?;
-            Layout::remove_quiet(part).await;
-            return Err(AppError::Conflict(
-                "sha256 mismatch, upload discarded".into(),
-            ));
         }
-    }
-
-    let (kind, content_type) = classify(&head, Some(&session.content_type), &session.name);
-    let meta = FileMeta {
-        id: paths::new_id(),
-        visibility: session.visibility,
-        path: session.path.clone(),
-        name: session.name.clone(),
-        content_type,
-        size: session.length,
-        sha256,
-        created_at: util::now_secs(),
-        kind,
-        thumbnail: st.thumbs.initial_status(kind),
-    };
-    let dest = st.layout.commit(part, meta.rel_uri()).await?;
-    session.file_id = Some(meta.id.clone());
-    let (s, m) = (session.clone(), meta.clone());
-    if let Err(e) = st.store.run(move |db| db.complete_upload(&s, &m)).await {
-        Layout::remove_quiet(dest).await;
-        return Err(e.into());
-    }
-    tracing::info!(id = %meta.id, upload = %session.id, size = meta.size, kind = ?meta.kind, "resumable upload finalised");
-    st.thumbs.spawn_eager(st, &meta);
-    Ok(meta)
+        head.truncate(n);
+        let mut h = Sha256::new();
+        h.update(&head);
+        std::io::copy(&mut f, &mut h)?;
+        Ok((hex::encode(h.finalize()), head))
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.into()))?
+    .map_err(Into::into)
 }
 
+/// `DELETE /v1/files/upload/{id}`: abort; the ids are free again.
 pub async fn delete(
     State(st): State<AppState>,
-    Path(id): Path<String>,
+    Path(ident): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    tus(async {
-        check_version(&headers)?;
-        let _guard = st.busy.try_acquire(&id).ok_or(AppError::Locked)?;
-        let s = load_session(&st, &id).await?;
-        let sid = s.id.clone();
-        st.store.run(move |db| db.delete_upload(&sid)).await?;
-        if s.file_id.is_none() {
-            Layout::remove_quiet(st.layout.upload_path(&s.id)).await;
+    wrap(
+        async {
+            check_version(&headers)?;
+            let s = load_session(&st, &ident).await?.ok_or(AppError::NotFound)?;
+            let _guard = st.busy.try_acquire(&s.id).ok_or(AppError::Locked)?;
+            common::release(&st, &s.id, st.layout.upload_path(&s.id)).await;
+            finish(base(StatusCode::NO_CONTENT))
         }
-        finish(base(StatusCode::NO_CONTENT))
-    }
-    .await)
+        .await,
+    )
 }

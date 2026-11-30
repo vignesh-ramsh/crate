@@ -3,20 +3,22 @@
 A lightweight, secure file storage and serving server written in Rust and
 served through Nginx.
 
-* **Storage:** `~/crate-vault/{public,private}/<path ≤ 3 levels>/<id prefix>/<uuid>`.
-  Directories are created automatically, and each file is named by its
-  UUIDv4 (no hyphens).
-* **Metadata:** embedded (redb), with fast lookup by id and folder listing.
-* **Temporary links** live in **Redis/Valkey** with a native TTL. One-time
-  usage is configurable: single-use (strict, or bound to the first client so
-  it can resume) or reusable until expiry, set server-wide or per link.
-* **Thumbnails** for images and videos are served by default. The original
-  must be requested explicitly.
-* **IP allowlists** (separate for upload and download, open by default) and
+* **Storage:** `~/crate-vault/{public,private}/<path ≤ 3 levels>/<id prefix>/<file id>`.
+  Directories are created automatically; each file is named by its UUIDv4 (no hyphens).
+* **One id argument for everything.** Give your own id at upload (for example Frappe's
+  `/private/files/vp.jpeg`, slashes included) and use it in every later call, or use ours.
+  A UUIDv4 you pass becomes the file id. An id that exists is always a `409`.
+* **Metadata:** embedded (redb): ids, name-sorted folder browsing, soft delete.
+* **Temporary links** live in **Redis/Valkey** with a native TTL. One-time usage is configurable
+  (single-use, or bound to the first client so it can resume, or reusable), server-wide or per link.
+* **One serving endpoint:** `GET /v1/files/{token | url | id}`. Temporary links serve private and
+  public files; a public file is also served by its id; a private file by its id is a generic 404.
+* **Thumbnails** for images and videos are served by default. The original must be requested explicitly.
+* **Deleting is soft**; a background job purges after a configurable retention (default 30 days).
+* **IP allowlists** (separate for the management API and for serving, open by default) and
   **per-IP rate limits**.
-* **Nginx serves the bytes** (`X-Accel-Redirect`): sendfile, Range, resume,
-  streaming.
-* **Uploads:** multipart (streamed) and **resumable chunked uploads** (tus 1.0).
+* **Nginx serves the bytes** (`X-Accel-Redirect`): sendfile, Range, resume, streaming.
+* **Uploads are resumable by default** (tus 1.0 on `POST /v1/files`); a plain multipart upload also works.
 
 See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the design, data
 flows and the security review.
@@ -40,7 +42,7 @@ Development without Nginx: `docker compose -f docker-compose.yml -f docker-compo
 
 * **[docs/SETUP.md](docs/SETUP.md)**: full step-by-step setup (requirements, Docker, bare metal, HTTPS, backups, troubleshooting)
 * **[docs/INTEGRATION.md](docs/INTEGRATION.md)**: connecting your applications, with Python/Node/PHP clients and Frappe
-* **[docs/API.md](docs/API.md)**: every endpoint with real sample requests, responses and error bodies
+* **[docs/API.md](docs/API.md)**: every endpoint with real sample requests, responses and error bodies, and the id rules
 
 ## Quick start (development, no nginx, no Docker)
 
@@ -57,28 +59,36 @@ printf 'delivery = "direct"\npublic_base_url = "http://127.0.0.1:8088"\n' > dev.
 
 ```bash
 KEY=Zk3...; API=http://127.0.0.1:8088
-# upload (private=1 is the default)
-curl -H "Authorization: Bearer $KEY" -F path=hr/photos/2026 -F private=1 -F file=@team.jpg $API/v1/files
-# {"id":"f74d…","kind":"image","content_type":"image/jpeg","thumbnail":"pending",…}
 
-# temporary link: thumbnail (default for images/videos), one-time
-curl -H "Authorization: Bearer $KEY" -d '{"ttl_secs":600}' $API/v1/files/f74d…/links
-# {"url":"…/d/q8W…/team.jpg","variant":"thumbnail","size":"md","one_time":true,…}
+# upload, with your own id (private=1 is the default); the response has file_id and foreign_id
+curl -H "Authorization: Bearer $KEY" -F path=hr/photos/2026 -F id=/private/files/team.jpg \
+     -F "file=@team.jpg" $API/v1/files
+# {"file_id":"f74d…","foreign_id":"/private/files/team.jpg","status":"active","kind":"image",…}
+
+# the single {id} argument: yours (percent-encoded) or ours
+curl -H "Authorization: Bearer $KEY" "$API/v1/files/info/%2Fprivate%2Ffiles%2Fteam.jpg"
+
+# temporary link: a thumbnail (the default for images/videos), one-time
+curl -H "Authorization: Bearer $KEY" -d '{"ttl_secs":600}' "$API/v1/files/link/%2Fprivate%2Ffiles%2Fteam.jpg"
+# {"url":"…/v1/files/q8W…/team.jpg","permanent":false,"variant":"thumbnail","size":"md","one_time":true,…}
 
 # the original must be asked for explicitly; this one is reusable for 10 minutes
-curl -H "Authorization: Bearer $KEY" -d '{"variant":"original","one_time":false}' $API/v1/files/f74d…/links
+curl -H "Authorization: Bearer $KEY" -d '{"original":true,"one_time":false,"ttl_secs":600}' $API/v1/files/link/f74d…
 
-curl -O -C - "http://127.0.0.1:8088/d/q8W…/team.jpg"   # resumable
+curl -O -C - "http://127.0.0.1:8088/v1/files/q8W…/team.jpg"        # resumable download, no key
+curl -H "Authorization: Bearer $KEY" "$API/v1/files/list?path=/hr"  # sub-folders and files of a folder
+curl -X DELETE -H "Authorization: Bearer $KEY" $API/v1/files/f74d…  # soft delete
 ```
 
-Resumable upload with any tus client:
+Resumable upload with any tus client (the Python, Node and PHP clients in `integrations/` do this for you):
 
 ```js
 new tus.Upload(file, {
-  endpoint: "https://files.example.com/v1/uploads",
+  endpoint: "https://files.example.com/v1/files",
   headers: { Authorization: `Bearer ${KEY}` },
   chunkSize: 8 * 1024 * 1024,
-  metadata: { path: "payroll/payslips/2026", private: "1", filename: file.name, filetype: file.type },
+  metadata: { path: "payroll/payslips/2026", private: "1", id: "/private/files/slip.pdf",
+              filename: file.name, filetype: file.type },
 }).start();   // the last PATCH response carries Crate-File-Id
 ```
 
