@@ -40,6 +40,7 @@ Development without Nginx: `docker compose -f docker-compose.yml -f docker-compo
 
 * **[docs/SETUP.md](docs/SETUP.md)**: full step-by-step setup (requirements, Docker, bare metal, HTTPS, backups, troubleshooting)
 * **[docs/INTEGRATION.md](docs/INTEGRATION.md)**: connecting your applications, with Python/Node/PHP clients and Frappe
+* **[docs/API.md](docs/API.md)**: every endpoint with real sample requests, responses and error bodies
 
 ## Quick start (development, no nginx, no Docker)
 
@@ -100,4 +101,5 @@ cargo test               # unit + HTTP tests (needs Valkey/Redis; video test nee
 scripts/e2e-nginx.sh     # real binary behind real nginx + Valkey + ffmpeg
 scripts/smoke-test.sh <url> <api-key>    # checks any running install (Docker, systemd, direct)
 cd integrations/python && CRATE_URL=... CRATE_KEY=... python3 -m unittest -v test_crate_client
+python3 scripts/gen-api-docs.py   # regenerates docs/API.md from real responses (after `cargo build`)
 ```

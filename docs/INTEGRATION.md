@@ -54,6 +54,8 @@ another framework needs.
 
 ## 2. API cheat sheet
 
+The full reference, with a real request and response for every endpoint and error, is in [API.md](API.md).
+
 All management calls need `Authorization: Bearer <api key>`. Errors are JSON: `{"error": "..."}`.
 
 ```bash

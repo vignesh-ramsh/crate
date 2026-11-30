@@ -257,6 +257,8 @@ Each class (upload and download) has its own token bucket per client:
 
 ## 9. API summary
 
+Real sample requests and responses for every endpoint: [API.md](API.md).
+
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | POST | `/v1/files` | key | multipart upload (`path`, `private`, `file`) |
